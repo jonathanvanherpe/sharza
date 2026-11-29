@@ -23,6 +23,7 @@ import (
 	"github.com/jonathanvanherpe/sharza/internal/role"
 	"github.com/jonathanvanherpe/sharza/internal/rpc"
 	"github.com/jonathanvanherpe/sharza/internal/store"
+	"github.com/gorilla/websocket"
 	"github.com/jonathanvanherpe/sharza/internal/supervisor"
 )
 
@@ -82,6 +83,7 @@ func NewMux(socketPath string) *http.ServeMux {
 	mux.HandleFunc("POST /api/roles/{role}/pause", roleMutateHandler(socketPath, rpc.MethodRolesPause))
 	mux.HandleFunc("POST /api/roles/{role}/resume", roleMutateHandler(socketPath, rpc.MethodRolesResume))
 	mux.HandleFunc("GET /api/logs", logsHandler(socketPath))
+	mux.HandleFunc("/api/events", eventsHandler(socketPath))
 
 	sub, err := fsSub(assets, "assets")
 	if err != nil {
@@ -260,4 +262,50 @@ func noCache(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
+}
+
+var wsUpgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
+func eventsHandler(socketPath string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		conn, err := wsUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+			}
+
+			var st supervisor.Status
+			if err := callRPC(socketPath, rpc.MethodStatus, nil, &st); err != nil {
+				_ = conn.WriteJSON(map[string]any{"error": err.Error()})
+				continue
+			}
+			var jobs []store.Job
+			if err := callRPC(socketPath, rpc.MethodJobsList, nil, &jobs); err != nil {
+				jobs = nil
+			}
+			var logs supervisor.LogsTailReply
+			_ = callRPC(socketPath, rpc.MethodLogsTail, supervisor.LogsTailParams{Limit: 300}, &logs)
+
+			if err := conn.WriteJSON(map[string]any{
+				"type":   "snapshot",
+				"status": st,
+				"jobs":   jobs,
+				"logs":   logs.Lines,
+			}); err != nil {
+				return
+			}
+		}
+	}
 }

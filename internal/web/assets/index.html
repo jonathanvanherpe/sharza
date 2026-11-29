@@ -320,6 +320,23 @@ document.getElementById('addjob').addEventListener('submit', async e => {
 
 refresh();
 setInterval(refresh, 3000);
+
+(function connectEvents() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(proto + '//' + location.host + '/api/events');
+  ws.onmessage = (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (Array.isArray(d.logs)) {
+        const pre = document.getElementById('logs');
+        const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+        pre.textContent = d.logs.length ? d.logs.join('\n') : 'no log lines captured yet';
+        if (stick) pre.scrollTop = pre.scrollHeight;
+      }
+    } catch (e) { /* ignore malformed frames */ }
+  };
+  ws.onclose = () => setTimeout(connectEvents, 2000);
+})();
 </script>
 </body>
 </html>
