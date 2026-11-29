@@ -831,7 +831,7 @@ async function main(argv) {
           : `Could not open a PR (${prError}).\nOpen one here: ${prUrl}`
         : "Committed locally only. No git remote is configured, so there is nothing " +
           "to review on a server yet."),
-    { title: "Sharza harness", priority: "default", tags: ["rocket"], url: prUrl || undefined },
+    { title: "Sharza harness", priority: "default", tags: ["rocket"], url: sid ? appDeepLink(sid) : (prUrl || undefined) },
   );
 
   console.log(`\n${landed} (agent exit ${run.exitCode}, ${run.durationMs}ms)`);
