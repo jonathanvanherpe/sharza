@@ -540,3 +540,12 @@ remains out of scope; only the grant needed for the exchange is emitted.
 ### P1 Gnutella push: slice landed
 
 Added push-assisted download path in `internal/engine/gnutella`: PUSH codec already existed; `peer.go` now dispatches inbound `MsgPush` to `Options.OnPush`; `engine.go` adds `Engine.FetchViaPush` (direct attempt, then PUSH on a delivering peer connection, accept on a callback listener, transfer over it via `Downloader.FetchWithClient`). Oracle leg (gtk-gnutella) skipped, not passed: no root here.
+
+### P6 human gate: decision posted, cycle stopped
+
+This cycle selected P6 (Desktop GUI and per-job VPN), which is marked `human-gate: true`
+in `docs/ROADMAP.md`. Per `/next-task` rule 1, no code was started. The maintainer
+decision question (approve P6 and implicitly un-defer P2's VPN work, or decline) was
+posted via ntfy to the sharza topic on 2026-11-29. The cycle stops here; the next
+runnable item only appears once that decision lands. Out of scope this cycle:
+implementing any P6 code, un-deferring P2, and all "Later, unsequenced" items.
