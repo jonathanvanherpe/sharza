@@ -160,28 +160,22 @@
 
   <div class="panel">
     <h2>Transfers</h2>
-    <p class="placeholder">
-      Nothing transferred yet: P0 workers are process stubs. Real downloads and
-      uploads arrive with P1 (Gnutella/Gnutella2 engine), then P5
-      (cross-network swarming). Until then the Jobs table above is a record,
-      not traffic.
-    </p>
+    <div id="transfers">no transfers yet</div>
   </div>
 
   <div class="panel">
     <h2>Search</h2>
     <p class="placeholder">
-      In-network search lands with the first engine: P1 Gnutella/Gnutella2
-      query routing, then P4 (eDonkey2000/Kad) source discovery. Nothing here
-      in P0.
+      Awaits engine and RPC work: no search RPC exists yet, so this panel is
+      not shipped functionality.
     </p>
   </div>
 
   <div class="panel">
     <h2>Peers</h2>
     <p class="placeholder">
-      A peer list arrives with the first engine (P1). Workers do not connect to
-      anything in P0.
+      Awaits engine and RPC work: no peer-list RPC exists yet, so this panel is
+      not shipped functionality.
     </p>
   </div>
 </main>
@@ -259,6 +253,22 @@ async function refresh() {
           </tr>`;
         }).join('') + '</tbody></table>'
       : 'no jobs yet';
+
+    document.getElementById('transfers').innerHTML = jobs.length
+      ? `<table><thead><tr><th>id</th><th>name</th><th>state</th><th>progress</th><th>verified</th></tr></thead><tbody>` +
+        jobs.map(j => {
+          const progress = j.size > 0
+            ? `${esc(j.complete)} / ${esc(j.size)}`
+            : `${esc(j.complete)} bytes`;
+          return `<tr>
+            <td>${esc(j.id)}</td>
+            <td>${esc(j.name)}</td>
+            <td class="${j.state === 'completed' ? 'up' : j.state === 'failed' ? 'down' : j.state === 'paused' ? 'paused' : ''}">${esc(j.state)}</td>
+            <td>${progress}</td>
+            <td class="${j.verified ? 'up' : 'down'}">${j.verified ? 'yes' : 'no'}</td>
+          </tr>`;
+        }).join('') + '</tbody></table>'
+      : 'no transfers yet';
 
     const pre = document.getElementById('logs');
     const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;

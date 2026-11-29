@@ -549,3 +549,11 @@ decision question (approve P6 and implicitly un-defer P2's VPN work, or decline)
 posted via ntfy to the sharza topic on 2026-11-29. The cycle stops here; the next
 runnable item only appears once that decision lands. Out of scope this cycle:
 implementing any P6 code, un-deferring P2, and all "Later, unsequenced" items.
+
+### P6 Web UI: Transfers panel live slice
+
+Made the Transfers panel render from the already-fetched `jobs` array (id, name,
+state, progress, verified) with an honest empty state, and dropped stale phase
+references from the Search and Peers placeholders. Out of scope: Search and Peers
+panels beyond honest placeholder text (no search/peer RPC exists yet), new RPC
+methods, engine wiring.
