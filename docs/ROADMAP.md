@@ -93,7 +93,7 @@ LimeWire-only extension no live peer will use.
 ## P2 — VPN kill-switch
 
 `human-gate: true` (privileged code)
-
+`deferred: true` (maintainer decision 2026-11-29: defer VPN work; do not select, do not notify)
 The first point at which the VPN goal is actually met.
 
 - `sharzad-vpn-netns.service`, namespace preparation helper

@@ -7,11 +7,16 @@ single next item to work on.
 
 Selection rules, in order:
 
+0. **Skip deferred items.** If an item (or an entire phase) is marked
+   `deferred: true`, treat it as out of scope for selection: do not pick it,
+   do not post an ntfy question about it, and do not stop. Move on to the next
+   actionable item. Deferred items are a maintainer decision to revisit later,
+   not a gate waiting on an answer.
 1. **Respect `human-gate`.** If the highest-value remaining item is marked
-   `human-gate: true`, do not start it. Post a question via ntfy describing
-   the decision needed, and stop. The categories behind a human gate are
-   privileged/netns code, new dependencies, licence changes, schema
-   migrations, and RPC surface changes.
+   `human-gate: true` (and not `deferred: true`), do not start it. Post a
+   question via ntfy describing the decision needed, and stop. The categories
+   behind a human gate are privileged/netns code, new dependencies, licence
+   changes, schema migrations, and RPC surface changes.
 2. **Finish before you start.** If an earlier phase's exit gate has unmet
    criteria, continue that phase. Do not open a new phase with an old one
    half-closed; the phases are ordered by verifiability for a reason.
