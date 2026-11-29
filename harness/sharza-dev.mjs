@@ -37,7 +37,6 @@ import {
 import { createPullRequest, parseRemote, compareUrl, resolveGitHubToken, pullRequestState, assignPullRequest } from "./github.mjs";
 import {
   changedPaths,
-  codeFilesFromPaths,
   parseImplementationReport,
   humanReadableTitle,
   buildPrBody,
@@ -638,12 +637,10 @@ async function main(argv) {
     git(["diff", "--name-only", "HEAD"]),
     git(["ls-files", "--others", "--exclude-standard"]),
   );
-  const codeFiles = codeFilesFromPaths(allChangedFiles);
   const haveChanges = allChangedFiles.length > 0;
-  const haveCodeChanges = codeFiles.length > 0;
 
   const report = parseImplementationReport(lastAssistantText(run.stdout));
-  const title = humanReadableTitle({ report, task, codeFiles, id });
+  const title = humanReadableTitle({ report, task, codeFiles: allChangedFiles, id });
 
   // A crashed agent is not a successful cycle even if its leftover changes
   // happen to compile. A quota failure or a timeout partway through leaves a
@@ -685,8 +682,6 @@ async function main(argv) {
   }
   if (!haveChanges) {
     reasons.push("no file changes were produced");
-  } else if (!haveCodeChanges) {
-    reasons.push("documentation-only changes; no code changed, so no pull request");
   }
 
   if (reasons.length > 0) {
@@ -776,7 +771,7 @@ async function main(argv) {
         head: branch,
         base: "main",
         title,
-        body: buildPrBody({ task, verify, report, codeFiles, title }) + "\n\n@" + notifyUser,
+        body: buildPrBody({ task, verify, report, codeFiles: allChangedFiles, title }) + "\n\n@" + notifyUser,
         token,
       });
       if (pr.ok && pr.number) {

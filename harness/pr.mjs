@@ -3,8 +3,8 @@
 // pr.mjs - turn a finished harness cycle into a reviewable pull request.
 //
 // Two rules matter here:
-//   1. A documentation-only cycle is not a code change. It must not produce a
-//      commit, a push or a pull request, however green the verify gates are.
+//   1. Every cycle that changes files lands, including documentation-only
+//      cycles: a doc change is still a change the maintainer must review.
 //   2. A pull request title and description must say what was implemented.
 //      The raw /next-task brief is input to the builder, not a human-facing
 //      title: it starts with "## Task Brief — `/next-task`" more often than
