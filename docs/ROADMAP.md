@@ -165,17 +165,24 @@ either network alone, with no duplicate fetching and every block verified.
 
 ---
 
-## P6 — Desktop GUI and per-job VPN
+## P6 — Web UI completion
 
-`human-gate: true` (new apt dependencies, privileged routing)
+`deferred: false`
 
-- `sharza-desktop`, native shell over the existing web frontend
-- per-job network namespaces, so one download can use the VPN and another
-  deliberately not
-- packaging: distro packages, Flathome notes
+Desktop GUI (`sharza-gtk`) and per-job VPN/network namespaces are deferred
+indefinitely (maintainer decision 2026-11-29): no privileged routing, and no
+native front-end. Work here is limited to the browser UI served by `sharzad`.
 
-**Exit gate:** the desktop client drives the full feature set through the
-existing RPC; two jobs route through different namespaces simultaneously.
+- make every panel live against the existing RPC surface: Transfers, Search,
+  Peers, engine status
+- replace polling with the WebSocket event stream where it helps
+- no new RPC methods that require worker-to-supervisor channels until that
+  channel exists; engine data may be surfaced through the supervisor's store
+  and logs in the meantime
+
+**Exit gate:** the web UI drives the full feature set already present in the
+daemon (jobs, logs, roles, status) with no placeholder panels for shipped
+functionality.
 
 ---
 
