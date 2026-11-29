@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// pr.test.mjs - guards the two rules that keep bogus pull requests out of the
-// harness: documentation-only cycles do not land, and PR titles describe the
-// implementation rather than the selector's raw brief.
+// pr.test.mjs - guards the rules that keep bogus pull requests out of the
+// harness: every file change lands (docs included), and PR titles describe
+// the implementation rather than the selector's raw brief.
 //
 // Run: node --test harness/pr.test.mjs
 
