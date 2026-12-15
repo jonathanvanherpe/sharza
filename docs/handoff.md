@@ -559,3 +559,24 @@ state, progress, verified) with an honest empty state, and dropped stale phase
 references from the Search and Peers placeholders. Out of scope: Search and Peers
 panels beyond honest placeholder text (no search/peer RPC exists yet), new RPC
 methods, engine wiring.
+
+### G2 KHL / `ukhl:` endpoints: URI form accepted, config still rejects it
+
+`ParseKHLEndpoint` in `internal/engine/gnutella/khl.go` turns a Shareaza
+`ukhl:host[:port]` URI (scheme case-insensitive, port defaulting to 6346) or a
+bare host:port into the UDP address the KHLR query goes to. `khlLoop` resolves
+every `Options.KHLHosts` entry through it, so the engine accepts the URI form.
+The KHL wire parser (`ParseKHLAnswer`), the loopback filter on returned hosts,
+and the engine dial path were already in place from earlier cycles.
+
+Left open, each a maintainer or follow-up decision:
+
+- `internal/config` still validates `gnutella_khl_hosts` as host:port only, so
+  a `ukhl:` entry in a config file is rejected at startup. Accepting the URI in
+  config is a validation change, not a schema change, and was outside this
+  brief's file list.
+- The brief described KHL as "line formats". KHL is a binary G2 packet exchange
+  (KHLR request, KHLA answer), not text lines. The tests cover the packet forms
+  Shareaza's `DiscoveryServices.cpp` and `G2Packet.h` describe, not a live
+  answer. Live verification against a 2026 `ukhl:` endpoint has not been done.
+- `U|` URL polling and default KHL endpoints stay out of scope, as before.
