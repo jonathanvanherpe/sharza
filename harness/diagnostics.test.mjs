@@ -14,6 +14,7 @@ import {
   needsPermission,
   buildFailureMessage,
   buildDecisionMessage,
+  notificationLink,
 } from "./diagnostics.mjs";
 
 test("an exact WAIT or a decision brief is distinguished from a task brief", () => {
@@ -79,6 +80,20 @@ test("decision notifications explain why no agent ran", () => {
     /Decision needed: \*\*Decision needed from you:\*\* approve the RPC change/,
   );
   assert.equal(needsPermission(msg), true);
+});
+
+test("a ready-for-review notification links to the PR, not the session", () => {
+  const deepLink = (id) => `opencodemobile://session/${id}`;
+  assert.equal(
+    notificationLink({
+      prUrl: "https://github.com/jonathanvanherpe/sharza/pull/98",
+      sessionID: "ses_abc",
+      deepLink,
+    }),
+    "https://github.com/jonathanvanherpe/sharza/pull/98",
+  );
+  assert.equal(notificationLink({ prUrl: null, sessionID: "ses_abc", deepLink }), "opencodemobile://session/ses_abc");
+  assert.equal(notificationLink({ prUrl: null, sessionID: null, deepLink }), undefined);
 });
 
 test("long model output is bounded for ntfy", () => {

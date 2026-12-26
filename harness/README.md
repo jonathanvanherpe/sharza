@@ -178,7 +178,8 @@ branching, notifies with the reason and what to do, and waits one hour before
 asking again (`gateUntil` in state, no model calls while waiting). If a cycle
 still fails, the notification includes the agent's own explanation of why no
 work landed plus a concrete next step (`diagnostics.mjs`), with a deep link to
-the session.
+the session. Ready-for-review notifications link to the pull request when one
+exists; pings that need an answer from you link to the session instead.
 
 The SQLite driver (`modernc.org/sqlite`) is currently the open gate. `P0` uses
 a dependency-free JSON store so the control plane could be proven without it;
