@@ -46,7 +46,7 @@ func TestSearchAndDownloadEndToEnd(t *testing.T) {
 	// serves the same bytes the Catalogue advertises, at the path the
 	// download client requests.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != fmt.Sprintf("/gnutella/%d", fileIndex) {
+		if r.URL.Path != fmt.Sprintf("/get/%d/shared.bin", fileIndex) {
 			http.NotFound(w, r)
 			return
 		}

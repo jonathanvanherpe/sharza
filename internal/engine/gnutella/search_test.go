@@ -179,6 +179,44 @@ func TestSearchIgnoresQueryHitWithNonMatchingDescriptorID(t *testing.T) {
 	}
 }
 
+// TestSearchQueryCarriesQueryFlagMark pins the wire form of the QUERY: the
+// speed field must have QUERY_F_MARK set. A QUERY without it is read by
+// gtk-gnutella as the ancient form and dropped before any logging, which
+// the live oracle showed as zero hits with no error.
+func TestSearchQueryCarriesQueryFlagMark(t *testing.T) {
+	engA, _ := startEngine(t, Options{
+		KeepAliveInterval: time.Hour,
+		IdleTimeout:       10 * time.Second,
+		SearchTimeout:     200 * time.Millisecond,
+	})
+	r, _ := dialEngine(t, engA.Addr().String())
+	waitForPeers(t, engA, 1)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := engA.Search("flagged")
+		done <- err
+	}()
+
+	hdr, payload := readMsg(t, r)
+	if hdr.Type != MsgQuery {
+		t.Fatalf("first message type = %s, want query", typeName(hdr.Type))
+	}
+	q, err := DecodeQuery(payload)
+	if err != nil {
+		t.Fatalf("query payload: %v", err)
+	}
+	if q.MinSpeed&QueryFlagMark == 0 {
+		t.Errorf("speed field = %#04x, want QUERY_F_MARK (%#04x) set", q.MinSpeed, QueryFlagMark)
+	}
+	if q.Search != "flagged" {
+		t.Errorf("search = %q, want %q", q.Search, "flagged")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+}
+
 // TestSearchTimeoutReturnsPartialHits pins the timeout path: of two live
 // peers, one answers and one stays silent. Search must run out its window
 // and return exactly the hit it collected, with no error. The answer is

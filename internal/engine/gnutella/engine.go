@@ -600,7 +600,7 @@ func (e *Engine) FetchViaPushConn(ctx context.Context, qh QueryHit, hit FileHit,
 // peer says why alongside whatever it did collect. No live peer is not an
 // error: the search simply finds nothing.
 func (e *Engine) Search(text string) ([]QueryHit, error) {
-	q := Query{MinSpeed: 0, Search: text}
+	q := Query{MinSpeed: QueryFlagMark, Search: text}
 	payload := EncodeQuery(q)
 	hdr := Header{
 		ID:     newDescriptorID(),

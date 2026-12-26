@@ -28,6 +28,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -180,7 +181,7 @@ func (d *Downloader) FetchWithClient(ctx context.Context, dir string, client *ht
 	}
 
 	src := d.QH.Source()
-	rawURL := fmt.Sprintf("http://%s/gnutella/%d", src, d.Hit.FileIndex)
+	rawURL := fmt.Sprintf("http://%s/get/%d/%s", src, d.Hit.FileIndex, url.PathEscape(d.Hit.FileName))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return DownloadResult{}, fmt.Errorf("gnutella: download request %s: %w", rawURL, err)

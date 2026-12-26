@@ -11,6 +11,11 @@ import (
 
 const (
 	queryHeaderMin = 2 // minimum speed (2 bytes LE)
+
+	// QueryFlagMark (bit 15 of the speed field) marks it as query flags
+	// rather than a speed. Without it, gtk-gnutella treats the query as
+	// ancient and drops it silently.
+	QueryFlagMark uint16 = 0x8000
 )
 
 // Query represents a Gnutella QUERY message (0x80).

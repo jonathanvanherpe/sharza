@@ -291,6 +291,29 @@ the length header, the `Range` header, the `Accept` header, the `Connection`
 header, the declared-size check, the body-length check, and the name
 sanitiser each turned its guarding test red before being reverted.
 
+### gtk-gnutella oracle: search and download now pass for real
+
+`TestGTK_GnutellaOracle` ran against gtk-gnutella 1.3.2-31 and passed: handshake,
+QueryHit, and a 1234-byte download that matched byte for byte. Three things were
+wrong, and each one hid the others:
+
+- **The QUERY speed field was 0.** gtk-gnutella's `search_request_get_flags()`
+  reads 0 as the ancient query form, and `search_request_preprocess()` drops it
+  as `MSG_DROP_ANCIENT_QUERY` with no log line. The fix sets QUERY_F_MARK
+  (`QueryFlagMark`, 0x8000). `TestSearchQueryCarriesQueryFlagMark` checks the wire
+  form; mutating the speed back to 0 turns it red.
+- **Downloads used `/gnutella/<index>`.** gtk-gnutella routes `/gnutella/…` to its
+  push-proxy parser (`sockets.c`), which answers 400. The upload server serves
+  `/get/<index>/<name>`. The two scripted servents were built around the old path
+  and now use the new one.
+- **The oracle config could not work.** `shared_dirs_paths` is not a
+  `config_gnet` key, `online_mode = 0` disables Gnet, and the default leaf mode
+  refuses a leaf peer. The advertised address was also the WAN IP.
+  `force_local_ip` pins loopback.
+
+Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
+They are listed in `docs/ROADMAP.md` under P1.
+
 ## Open questions
 
 ### P4 first slice: ed2k framing only
