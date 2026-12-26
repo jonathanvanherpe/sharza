@@ -588,3 +588,24 @@ in the web UI and CLI, and lifted the RPC human gate going forward: there are
 no external clients depending on the RPC yet. `docs/ROADMAP.md`,
 `.opencode/command/next-task.md` and `harness/README.md` were updated so
 selection no longer stops at RPC surface changes.
+
+### P1 explicit unverified job state (UI and RPC)
+
+`sharza.jobs.list` now returns a `verification` field per job (`verified` or
+`unverified`), derived by `verificationOf` in `internal/supervisor/verify.go`
+from the job's sources, not from the stored flag alone. The Transfers table
+renders `verified` or an explicit `unverified` in the warn colour, instead of
+`yes`/`no`. The stored `verified` field is unchanged. The scheduler does not
+read it, so nothing downstream changed.
+
+Left open, each out of scope for this slice:
+
+- `cmd/sharza-ctl` still prints `verified: yes/no` and a "no content hash" note
+  (`cmd/sharza-ctl/main.go` ~L229-256). Switching it to the `verification`
+  field is a small follow-up; the brief kept the CLI out of scope.
+- The scheduler does not yet check verification before trusting a Gnutella-only
+  job's blocks. The brief forbids treating them as trustworthy, and the swarm
+  already tracks verification per network, so the wiring is a separate slice.
+- No oracle check. `gtk-gnutella` is not installed on this host, and the
+  supervisor state is not a wire-protocol behaviour, so there was nothing for an
+  oracle to compare.

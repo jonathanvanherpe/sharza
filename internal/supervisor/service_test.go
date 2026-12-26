@@ -222,6 +222,55 @@ func TestAddCannotSelfDeclareVerifiedWithoutEvidence(t *testing.T) {
 	}
 }
 
+// The list reports an explicit verification state per job. A Gnutella-only
+// job must read unverified, and a content-hashed BitTorrent job verified.
+func TestJobsListReportsVerification(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+
+	var gnu, bt AddJobReply
+	if err := h.call(rpc.MethodJobsAdd, AddJobParams{
+		ID: "gnu", Name: "gnutella-only.bin",
+		URIs: []string{"gnutella://cid:0123456789abcdef"},
+	}, &gnu); err != nil {
+		t.Fatalf("add gnutella: %v", err)
+	}
+	if err := h.call(rpc.MethodJobsAdd, AddJobParams{
+		ID: "bt", Name: "ubuntu.iso",
+		URIs: []string{"magnet:?xt=urn:btih:deadbeef"},
+	}, &bt); err != nil {
+		t.Fatalf("add bt: %v", err)
+	}
+
+	var listed []JobView
+	if err := h.call(rpc.MethodJobsList, nil, &listed); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	got := map[string]string{}
+	for _, v := range listed {
+		got[v.ID] = v.Verification
+	}
+	if got["gnu"] != VerificationUnverified {
+		t.Errorf("gnutella job verification = %q, want %q", got["gnu"], VerificationUnverified)
+	}
+	if got["bt"] != VerificationVerified {
+		t.Errorf("bitTorrent job verification = %q, want %q", got["bt"], VerificationVerified)
+	}
+}
+
+// A stored Verified flag must not make a Gnutella-only job verified: the
+// sources are re-checked, so the decision holds even against a bad stored flag.
+func TestVerificationOfIgnoresStoredFlagWithoutHash(t *testing.T) {
+	t.Parallel()
+	j := store.Job{
+		URIs:     []string{"gnutella://cid:0123456789abcdef"},
+		Verified: true,
+	}
+	if got := verificationOf(j); got != VerificationUnverified {
+		t.Errorf("verificationOf(gnutella, stored=true) = %q, want %q", got, VerificationUnverified)
+	}
+}
+
 func TestMutationsOnMissingJobReportPrecondition(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
