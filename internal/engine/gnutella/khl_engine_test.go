@@ -290,3 +290,55 @@ func TestEngineCacheAndKHLNoDoubleDial(t *testing.T) {
 		t.Errorf("src peer count = %d, want 1", peerCount(src))
 	}
 }
+
+// TestEngineDialsUKHLURIEndpoint: an endpoint written as the Shareaza
+// `ukhl:host:port` URI must resolve to the same UDP query as a bare
+// host:port, so the host it returns is dialed.
+func TestEngineDialsUKHLURIEndpoint(t *testing.T) {
+	target, _ := startEngine(t, Options{
+		KeepAliveInterval: time.Hour,
+		IdleTimeout:       10 * time.Second,
+	})
+
+	var fetches atomic.Int64
+	srv, err := NewG2UDP("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	srv.setHandler(func(remote net.Addr, pkt *G2Packet) {
+		if pkt == nil || pkt.Type != "KHLR" {
+			return
+		}
+		fetches.Add(1)
+		_ = srv.Send(context.Background(), remote, khlTestAnswer(t, target.Addr().String()))
+	})
+
+	src, _ := startEngine(t, Options{
+		KHLHosts:          []string{"ukhl:" + srv.Addr().String()},
+		khlAllowLoopback:  true,
+		KeepAliveInterval: time.Hour,
+		IdleTimeout:       10 * time.Second,
+	})
+
+	deadline := time.Now().Add(testDeadline)
+	for {
+		if peerCount(src) > 0 && peerCount(target) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ukhl:-fetched peer never dialed: src peers=%d, target peers=%d, fetches=%d",
+				peerCount(src), peerCount(target), fetches.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if fetches.Load() == 0 {
+		t.Fatal("the engine never queried the ukhl: endpoint")
+	}
+}

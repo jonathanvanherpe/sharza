@@ -231,3 +231,37 @@ func TestNewKHLRequestType(t *testing.T) {
 		t.Fatal("request should be leaf")
 	}
 }
+
+// TestParseKHLEndpoint pins the endpoint forms the engine accepts: the
+// Shareaza ukhl: URI (scheme case-insensitive, port optional) and a
+// bare host:port, with every malformed form rejected rather than dialed.
+func TestParseKHLEndpoint(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"ukhl:cache.example.org:6346", "cache.example.org:6346", true},
+		{"UKHL:1.2.3.4:7000", "1.2.3.4:7000", true},
+		{"ukhl:1.2.3.4", "1.2.3.4:6346", true},
+		{"  ukhl:cache.example.org  ", "cache.example.org:6346", true},
+		{"ukhl:[::1]:6346", "[::1]:6346", true},
+		{"1.2.3.4:6346", "1.2.3.4:6346", true},
+		{"cache.example.org", "cache.example.org:6346", true},
+		{"", "", false},
+		{"ukhl:", "", false},
+		{"ukhl:  ", "", false},
+		{"ukhl:host:0", "", false},
+		{"ukhl:host:65536", "", false},
+		{"ukhl:host:abc", "", false},
+		{"ukhl:bad host:6346", "", false},
+		{"ukhl:::1", "", false},
+		{"ukhl:[::1]", "", false},
+	}
+	for _, c := range cases {
+		got, ok := ParseKHLEndpoint(c.in)
+		if ok != c.ok || got != c.want {
+			t.Errorf("ParseKHLEndpoint(%q) = (%q, %v), want (%q, %v)", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}

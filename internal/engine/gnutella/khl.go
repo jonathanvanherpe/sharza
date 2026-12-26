@@ -126,6 +126,49 @@ func ParseKHLAnswer(pkt *G2Packet) []KHLHost {
 	return hosts
 }
 
+// khlURIScheme is the prefix Shareaza writes for a G2 UDP host cache,
+// and khlDefaultPort is the port it falls back to when the URI names
+// none (protocolPorts[PROTOCOL_G2], also 6346).
+const (
+	khlURIScheme   = "ukhl:"
+	khlDefaultPort = 6346
+)
+
+// ParseKHLEndpoint turns a KHL endpoint into the host:port the UDP
+// query is sent to. It accepts the Shareaza URI form `ukhl:host[:port]`
+// (scheme matched case-insensitively, port optional and defaulting to
+// 6346) and a bare host:port. It returns false for an empty host, a
+// host with whitespace, an out-of-range port, and a portless host that
+// contains a colon or bracket (an IPv6 literal must be written with a
+// port, `[::1]:6346`, so there is no ambiguity). Unlike the cache
+// filter this does not drop loopback:
+// the endpoint is configured by the operator, not handed to us by a
+// remote host.
+func ParseKHLEndpoint(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) >= len(khlURIScheme) && strings.EqualFold(s[:len(khlURIScheme)], khlURIScheme) {
+		s = s[len(khlURIScheme):]
+	}
+	if s == "" {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		if strings.ContainsAny(s, ":[]") {
+			return "", false
+		}
+		host, port = s, strconv.Itoa(khlDefaultPort)
+	}
+	if host == "" || strings.ContainsAny(host, " \t\r\n") {
+		return "", false
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	return net.JoinHostPort(host, strconv.Itoa(n)), true
+}
+
 // FetchKHLHosts fetches hosts from a ukhl: address using the production
 // loopback policy (loopback addresses are dropped).
 func FetchKHLHosts(ctx context.Context, addr string) ([]KHLHost, error) {
@@ -228,8 +271,6 @@ func parseKHLInline(b []byte) (string, int, int64, bool, bool) {
 	return "", 0, 0, false, false
 }
 
-
-
 func isKHLHubType(t string) bool {
 	t = strings.ToUpper(strings.TrimSpace(t))
 	return t == "NH" || t == "CH" || t == "NEIGHBOUR_HUB" || t == "CACHED_HUB"
@@ -249,7 +290,6 @@ func isKHLTimestampType(t string) bool {
 	t = strings.ToUpper(strings.TrimSpace(t))
 	return t == "TS" || t == "TIMESTAMP"
 }
-
 
 func khlUint32BE(b []byte) uint32 {
 	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])

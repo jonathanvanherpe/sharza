@@ -69,8 +69,10 @@ type Options struct {
 	// KHLHosts lists UDP host:port endpoints of G2 KHL / `ukhl:` host
 	// caches. Each is queried once at Run start, exactly like Caches,
 	// and every host it returns is fed into the same dial machinery.
-	// Endpoint addresses are supplied by the caller; resolving or
-	// polling `ukhl:` URLs is out of scope for this slice.
+	// Each entry is a host:port or a Shareaza `ukhl:host[:port]` URI
+	// (see ParseKHLEndpoint). Polling the `U|` or KHL URLs that a cache
+	// hands back is out of scope: only the endpoints named here are
+	// queried.
 	KHLHosts []string
 
 	// khlAllowLoopback relaxes the KHL host filter so that a loopback
@@ -369,7 +371,14 @@ func (e *Engine) khlLoop(ctx context.Context, endpoint string) {
 	defer e.wg.Done()
 	logf := e.opts.Logf
 
-	hosts, err := e.fetchKHL(ctx, endpoint)
+	// An endpoint may be written as a Shareaza `ukhl:host[:port]` URI
+	// or a bare host:port; both resolve to the UDP address queried.
+	addr, ok := ParseKHLEndpoint(endpoint)
+	if !ok {
+		logf("khl %s: not a host[:port] or ukhl: endpoint", endpoint)
+		return
+	}
+	hosts, err := e.fetchKHL(ctx, addr)
 	if err != nil {
 		logf("khl %s: %v", endpoint, err)
 		return
