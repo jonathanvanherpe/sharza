@@ -66,15 +66,27 @@ leaves the supervisor and other workers healthy.
 The first real engine, and the project's origin. Reference material is the
 g2.doxu.org specification read alongside Shareaza's implementation.
 
-- **bootstrap and host discovery — the active item:** a GWebCache client
-  (`gnutella_caches`) feeds the engine's dial loop, so a fresh daemon finds
-  peers without a hand-maintained `gnutella_peers`; the G2 KHL / `ukhl:`
-  host cache is its follow-up
-- Gnutella 0.6: handshake, ping/pong, query routing, push, browse, download
-- Gnutella2: tree packet codec, UDP transceiver, hub topology, query hash
-  tables, `PART` completeness advertisement
-- HTTP transfer layer for G2, and honest reporting of partial availability
-- differential test against gtk-gnutella
+- **Open, in order of priority** (each needs its own oracle evidence before
+  it counts as done; scripted-peer tests alone do not close a bullet):
+  1. **gtk-gnutella oracle, search and download:** passing since 2026-12-26
+     (`TestGTK_GnutellaOracle`, env-gated on `GTK_GNUTELLA_BIN`). It is
+     loopback-only with gtk-gnutella in ultrapeer mode, because the stock leaf
+     mode refuses a leaf peer. Keep it passing; it is the P1 exit-gate evidence.
+  2. **Browse:** `browse.go` exists and has scripted tests, but no gtk-gnutella
+     oracle run. Add a controlled loopback browse against gtk-gnutella, then
+     check the `/gnutella/browse/v1` path against what gtk-gnutella serves.
+  3. **Push:** `FetchViaPush` and the PUSH codec exist, with scripted tests.
+     Needs a firewalled-downloader oracle run against gtk-gnutella, which will
+     need a network namespace or a second loopback peer.
+  4. **Query forwarding and horizon routing** beyond the direct link. Only the
+     direct-peer path is proven.
+  5. **Gnutella2 beyond the KHL and bootstrap work:** the G2 tree codec, UDP
+     transceiver, hub topology and query hash tables exist in code but have no
+     oracle evidence. gtk-gnutella's G2 mode is the oracle to use.
+- **Bootstrap and host discovery:** largely landed. A GWebCache client
+  (`gnutella_caches`) feeds the dial loop, and `ukhl:` KHL endpoints are accepted
+  in config. Open decisions: default `gnutella_caches`, and live `ukhl:`
+  verification.
 - explicit **unverified job** state where a job is Gnutella-only
 - full job list, add, pause, resume, remove in web UI and CLI against a real
   engine (this is the first phase the UI controls something real)

@@ -43,10 +43,14 @@ func TestGTK_GnutellaOracle(t *testing.T) {
 		t.Fatalf("write seed file: %v", err)
 	}
 
-	// Minimal config: loopback listener, one shared directory, no outbound
-	// ultrapeer connections (so no public swarm is contacted).
+	// Loopback-only config: one shared directory, no bootstrap into the public
+	// swarm (stop_host_get), and the advertised address forced to loopback so
+	// the hit points back at this test host rather than the WAN address.
+	// gtk-gnutella's default leaf mode refuses a leaf peer ("204 Shielded leaf
+	// node"), so this instance runs as an ultrapeer. Keys are config_gnet names
+	// ("shared_dirs", not the internal "shared_dirs_paths").
 	configPath := filepath.Join(configDir, "config_gnet")
-	cfg := fmt.Sprintf("listen_port = %d\nshared_dirs_paths = %s\nscan_extensions = --all--\nonline_mode = 0\nmax_ultrapeers = 0\nmax_connections = 8\n", gtkPort, shareDir)
+	cfg := fmt.Sprintf("listen_port = %d\nshared_dirs = %q\nonline_mode = TRUE\nstop_host_get = TRUE\nconfigured_peermode = 2\ncurrent_peermode = 2\nforce_local_ip = TRUE\nforced_local_ip = \"127.0.0.1\"\n", gtkPort, shareDir)
 	if err := os.WriteFile(configPath, []byte(cfg), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}

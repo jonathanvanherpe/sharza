@@ -79,7 +79,7 @@ func TestDownloadFullFileAndRequestHeaders(t *testing.T) {
 		got.accept = r.Header.Get("Accept")
 		got.conn = r.Header.Get("Connection")
 		got.ua = r.Header.Get("User-Agent")
-		if r.URL.Path != fmt.Sprintf("/gnutella/%d", index) {
+		if r.URL.Path != fmt.Sprintf("/get/%d/song.mp3", index) {
 			http.NotFound(w, r)
 			return
 		}
@@ -96,8 +96,8 @@ func TestDownloadFullFileAndRequestHeaders(t *testing.T) {
 		t.Fatalf("Fetch: %v", err)
 	}
 
-	if got.path != fmt.Sprintf("/gnutella/%d", index) {
-		t.Errorf("request path = %q, want /gnutella/%d", got.path, index)
+	if got.path != fmt.Sprintf("/get/%d/song.mp3", index) {
+		t.Errorf("request path = %q, want /get/%d/song.mp3", got.path, index)
 	}
 	if got.xgcl != strconv.Itoa(size) {
 		t.Errorf("X-Gnutella-Content-Length = %q, want %d", got.xgcl, size)
