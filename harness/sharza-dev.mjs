@@ -30,9 +30,12 @@ import {
   route,
   reportCooldown,
   cooledDown,
+  cooldownEndsAt,
+  toolCandidates,
   classifyDifficulty,
   resourceExhaustion,
-  RESOURCE_PAUSE_MS,
+  discoverModels,
+  checkCandidateList,
 } from "./router.mjs";
 import { createPullRequest, parseRemote, compareUrl, resolveGitHubToken, pullRequestState, assignPullRequest } from "./github.mjs";
 import {
@@ -61,6 +64,45 @@ const exec = promisify(execFile);
 
 /** How long to wait after a selector decision brief before asking again. */
 const DECISION_WAIT_MS = 60 * 60_000;
+const MODEL_LIST_CHECK_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Once a week, compare the curated model list with what OpenCode reports.
+ *
+ * Only reports: a new model has not been checked for tool use, so adding it
+ * stays a maintainer decision. The notification is low priority and sent at
+ * most once a week, and only when the list has drifted.
+ */
+async function weeklyModelListCheck(state, dryRun) {
+  const last = Date.parse(state.modelListCheckedAt ?? "");
+  if (Number.isFinite(last) && Date.now() - last < MODEL_LIST_CHECK_MS) return;
+
+  const discovered = await discoverModels();
+  if (discovered.length === 0) return;
+  const { stale, added: allAdded } = checkCandidateList(discovered);
+  // Report each new model once. Otherwise the same unlisted models would be
+  // announced every week for as long as they stay out of the list.
+  const seen = new Set(state.modelListSeen ?? []);
+  const added = allAdded.filter((id) => !seen.has(id));
+  if (dryRun) {
+    console.log(`model list check: stale=${stale.length} new=${added.length}`);
+    return;
+  }
+  if (stale.length > 0 || added.length > 0) {
+    await notify(
+      "Sharza model list drifted from OpenCode.\n" +
+        (stale.length ? `No longer listed (skipped until removed from router.mjs):\n${stale.join("\n")}\n` : "") +
+        (added.length ? `New free/Go models not in the list:\n${added.join("\n")}\n` : "") +
+        "Review and update TIERS in harness/router.mjs.",
+      { title: "Sharza harness", priority: "low", tags: ["clipboard"] },
+    );
+  }
+  saveState({
+    ...loadState(),
+    modelListCheckedAt: new Date().toISOString(),
+    modelListSeen: [...new Set([...seen, ...allAdded])],
+  });
+}
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STATE_DIR = path.join(REPO, "harness", ".state");
@@ -157,35 +199,6 @@ function loadState() {
 function saveState(state) {
   mkdirSync(STATE_DIR, { recursive: true });
   writeFileSync(STATE_FILE, `${JSON.stringify(state, null, 2)}\n`);
-}
-
-/**
- * Stop the harness for six hours after the quota runs out.
- *
- * The pause is written to state rather than kept in memory so it survives the
- * service restarting, and it is honoured at the top of `main()` rather than by
- * exiting: the loop wrapper retries `--once` every few minutes, and exiting
- * early would turn the retries into a stream of processes that each select a
- * task and spend a run discovering the same exhausted quota.
- *
- * One notification per pause, sent here where the decision is made, so a
- * service restart during the window does not page the maintainer again.
- */
-async function pauseForQuota({ reason, model, task, branch, sessionID }) {
-  const until = new Date(Date.now() + RESOURCE_PAUSE_MS).toISOString();
-  saveState({ ...loadState(), pausedUntil: until });
-  console.log(`${reason}${model ? ` (${model})` : ""}; pausing the harness 6h (until ${until})`);
-
-  await notify(
-    `Sharza harness paused until ${until} (6h).\n${reason}${model ? `\nModel: ${model}` : ""}` +
-      (task ? `\nTask: ${task.split("\n")[0]}` : "") +
-      (branch ? `\nBranch: ${branch}` : "") +
-      `\n\nNo cycles will run until the pause expires.`,
-    // Tapping the notification opens the run that hit the wall, so the retry
-    // that exhausted the quota can be read in the app instead of guessed at.
-    { title: "Sharza harness", priority: "high", tags: ["zzz"], url: appDeepLink(sessionID) },
-  );
-  return until;
 }
 
 function git(args, opts = {}) {
@@ -409,13 +422,6 @@ async function main(argv) {
 
   if (args.has("--status")) {
     console.log(JSON.stringify(state, null, 2));
-    const pausedUntilMs = Date.parse(state.pausedUntil ?? "");
-    if (Number.isFinite(pausedUntilMs) && pausedUntilMs > Date.now()) {
-      console.log(
-        `paused until ${new Date(pausedUntilMs).toISOString()} ` +
-          `(${Math.round((pausedUntilMs - Date.now()) / 60000)}m left) after quota exhaustion`,
-      );
-    }
     const cooldown = await cooledDown();
     if (cooldown.length > 0) console.log(`in cooldown: ${cooldown.join(", ")}`);
     const checkAt = Date.parse(state.nextPRCheckAt ?? "");
@@ -445,35 +451,7 @@ async function main(argv) {
   const dryRun = args.has("--dry-run");
   const forcedTask = valueOf("task");
 
-  // A run that died on the OpenCode Go quota puts the whole harness to sleep
-  // for six hours instead of letting the service loop retry it. Sleeping in
-  // this process is what makes that a pause: any retry the loop starts inside
-  // the window blocks here, so no task is selected and no second agent is
-  // spawned against a quota that has no room for either of them. The loop
-  // itself is untouched; it only ever calls --once.
-  //
-  // --dry-run and --task are explicit human invocations, so they report the
-  // pause and proceed rather than hanging for hours with nothing to show.
-  const pausedUntilMs = Date.parse(state.pausedUntil ?? "");
-  const pauseRemainingMs = Number.isFinite(pausedUntilMs) ? pausedUntilMs - Date.now() : 0;
-  if (pauseRemainingMs > 0) {
-    const until = new Date(pausedUntilMs).toISOString();
-    if (dryRun || forcedTask) {
-      // An explicit human run reports the pause and proceeds, and deliberately
-      // leaves it in place: peeking at the harness should not cancel the wait
-      // the automated loop is honouring.
-      console.log(`paused until ${until} after quota exhaustion; proceeding anyway (explicit run)`);
-    } else {
-      console.log(
-        `paused until ${until} after quota exhaustion; sleeping ` +
-          `${Math.round(pauseRemainingMs / 60000)}m instead of starting another cycle`,
-      );
-      await sleep(pauseRemainingMs);
-      // The pause is spent; drop it so a later failure starts a fresh one.
-      state = { ...loadState(), pausedUntil: null };
-      saveState(state);
-    }
-  }
+  await weeklyModelListCheck(state, dryRun);
 
   const token = resolveGitHubToken();
   let remoteInfo = null;
@@ -616,7 +594,17 @@ async function main(argv) {
           })
         : null;
       if (exhausted) {
-        await pauseForQuota({ reason: `could not select a task: ${exhausted}`, model: selectionModel });
+        // Cool the model that ran out and let the next cycle route around it,
+        // rather than pausing every model for six hours.
+        if (selectionModel) {
+          await reportCooldown(selectionModel, { stderr: picked.stderr, stdout: picked.stdout.slice(-8_000) });
+        }
+        await notify(
+          `Sharza harness could not pick a task: ${exhausted}.\n` +
+            `Model cooled: ${selectionModel ?? "unknown"} (6h, or the reset time the provider gave). ` +
+            "Another model will be tried on the next cycle.",
+          { title: "Sharza harness", priority: "high", tags: ["zzz"] },
+        );
         console.error(picked.stderr || "no task brief produced");
         return 1;
       }
@@ -704,6 +692,39 @@ async function main(argv) {
     return 0;
   }
 
+  // Route first. The brief's difficulty decides which tier is tried: easy work
+  // starts cheap, normal work starts strong. Free models come first and Google
+  // is the last fallback. A model that hits a limit is cooled (6h, or the reset
+  // time the provider gave), so the next cycle routes around it.
+  const exclude = await cooledDown();
+  const difficulty = classifyDifficulty(task);
+  const chosen = await route({ needsTools: true, difficulty, exclude });
+  if (!chosen.available) {
+    // Every tool-capable model is cooling after a limit: wait for the first
+    // one to recover rather than retrying every few minutes. No model calls.
+    const endsAt = cooldownEndsAt(toolCandidates());
+    if (endsAt && endsAt > Date.now()) {
+      const until = new Date(endsAt).toISOString();
+      console.log(`all tool-capable models are cooling; waiting until ${until}; no model calls`);
+      if (loadState().limitUntil !== until) {
+        await notify(
+          `All tool-capable models are cooling after usage limits.\n` +
+            `The harness waits until ${until}, then retries automatically.`,
+          { title: "Sharza harness", priority: "high", tags: ["zzz"] },
+        );
+      }
+      saveState({ ...loadState(), limitUntil: until });
+      if (!dryRun) await sleep(endsAt - Date.now());
+      return 0;
+    }
+    await notify(
+      `No reachable model with working tool use. ${chosen.reason}`,
+      { title: "Sharza harness", priority: "urgent", tags: ["rotating_light"] },
+    );
+    console.error(chosen.reason);
+    return 1;
+  }
+
   // 2. Branch. A cycle must start from current main, or the MR diff grows
   //    without bound.
   //
@@ -722,20 +743,8 @@ async function main(argv) {
   }
   git(["checkout", "-B", branch, base]);
 
-  // 3. Route and run. The brief's difficulty decides which tier is tried
-  //    first: easy work starts cheap, normal work starts strong. A model that
-  //    rate-limits is recorded below so the next cycle routes around it.
-  const exclude = await cooledDown();
-  const difficulty = classifyDifficulty(task);
-  const chosen = await route({ needsTools: true, difficulty, exclude });
-  if (!chosen.available) {
-    await notify(
-      `No reachable model with working tool use. ${chosen.reason}`,
-      { title: "Sharza harness", priority: "urgent", tags: ["rotating_light"] },
-    );
-    console.error(chosen.reason);
-    return 1;
-  }
+  // 3. Run. The routed model was chosen before the branch was created, so a
+  //    cycle with no usable model never leaves an empty branch behind.
   console.log(`model: ${chosen.model} (${chosen.tier}, ${difficulty} task) - ${chosen.reason}\n`);
 
   const run = await runAgent({
@@ -837,25 +846,17 @@ async function main(argv) {
     // the cycle changed no code. A session deep link is attached when the
     // event stream reported one, so a tap opens the exact run.
     if (sid) console.log(`sessionID=${sid} from stream; attaching OpenCode deep link`);
-    if (exhausted) {
-      await pauseForQuota({
-        reason: `cycle ${id} could not run: ${exhausted}`,
-        model: chosen.model,
-        task,
-        branch,
-        sessionID: sid ?? undefined,
-      });
-    } else {
-      await notify(
-        buildFailureMessage({ id, why, agentText, branch }),
-        {
-          title: "Sharza harness",
-          priority: "high",
-          tags: ["x"],
-          url: sid ? appDeepLink(sid) : undefined,
-        },
-      );
-    }
+    // A limit cools only the model that hit it (reportCooldown above), so the
+    // next cycle routes to the next free model instead of pausing everything.
+    await notify(
+      buildFailureMessage({ id, why, agentText, branch }),
+      {
+        title: "Sharza harness",
+        priority: "high",
+        tags: ["x"],
+        url: sid ? appDeepLink(sid) : undefined,
+      },
+    );
 
     // Reload rather than reusing the state read at the top of main: a pause
     // written above must survive this write, and the object here is otherwise

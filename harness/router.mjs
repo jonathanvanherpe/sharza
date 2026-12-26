@@ -13,6 +13,7 @@
 //     be handed tool-using work just because it is free.
 
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -32,9 +33,9 @@ export const TIERS = [
     name: "strong",
     tools: true,
     candidates: [
-      // Filled in from live discovery below; kept explicit so a maintainer
-      // can pin a preference without editing discovery logic.
-      "opencode-go/beam-free",
+      // Free first: OpenCode Go subscription models count as free, then the
+      // free OpenCode models, then Google as the last fallback. Refreshed from
+      // `opencode models`; see checkCandidateList() for the weekly drift check.
       "opencode-go/claude-haiku-5-5",
       "opencode-go/deepseek-v4.1-flash",
       "opencode-go/mimo-v2.6-flash",
@@ -42,30 +43,29 @@ export const TIERS = [
       "opencode-go/gpt-6-luna",
       "opencode-go/mimo-v2.6-pro",
       "opencode-go/deepseek-v4-pro",
-      // Non-Go alternatives come only after the subscription models.
       "opencode/big-pickle",
-      "google/gemini-3.5-flash",
+      "opencode/deepseek-v4.1-flash-free",
+      "google/gemini-3.6-flash",
       "google/gemini-3.1-pro-preview",
     ],
   },
   {
-    // The low-cost tool-capable tier. Free Go models first, then its inexpensive
-    // paid flash models. Other providers are explicit last-resort fallbacks.
+    // The low-cost tool-capable tier, free models first. Google is the last fallback.
     name: "fast",
     tools: true,
     candidates: [
-      "opencode-go/beam-free",
-      "opencode-go/minimax-m3.1-flash-free",
-      "opencode-go/longcat-2.5-preview-free",
+      "opencode-go/minimax-m3.1-flash",
+      "opencode-go/longcat-2.5",
       "opencode-go/mimo-v2.6-flash",
       "opencode-go/deepseek-v4.1-flash",
+      "opencode-go/deepseek-v4.1-flash-fast",
       "opencode-go/glm-5.3-flash",
-      // Non-Go fallbacks are not counted against the Go subscription.
-      "opencode/glm-5.3-flash-free",
+      "opencode/mimo-v2.6-flash-free",
+      "opencode/nemotron-3.5-lightning-free",
       "opencode/deepseek-v4.1-flash-free",
       "opencode/big-pickle",
-      "google/gemini-3.7-flash",
-      "google/gemini-2.5-flash",
+      "google/gemini-3.5-flash-lite",
+      "google/gemini-2.5-flash-lite",
     ],
   },
   {
@@ -218,7 +218,7 @@ export async function route(req = {}) {
     if (!tier) continue;
     if (needsTools && !tier.tools) continue;
     for (const candidate of tier.candidates) {
-      if (exclude.has(candidate)) continue;
+      if (isExcluded(candidate, exclude)) continue;
       if (available.size > 0 && !available.has(candidate)) continue;
       return {
         model: candidate,
@@ -327,10 +327,9 @@ export function resourceExhaustion(err = {}) {
  * look quota-shaped. The caller uses the return value so "did we act on this"
  * is decided once, here, rather than guessed again at the call site.
  *
- * A timeout is recorded too, so a model that just timed out is not the first
- * candidate next time. That is separate from the global pause in
- * `sharza-dev.mjs`: the cooldown steers the next cycle, the pause stops there
- * being a next cycle for six hours.
+ * A limit cools the model for the reset time the provider reports, or six hours
+ * when it reports none. A timeout cools it for 30 minutes, since it is not a
+ * limit but may still mean the model is struggling.
  *
  * @param {string} model
  * @param {{status?: number, body?: string, message?: string, stderr?: string, stdout?: string}} err
@@ -370,12 +369,61 @@ export async function reportCooldown(model, err = {}) {
   } catch {
     state = {};
   }
-  // An exhausted allowance is not worth retrying before the harness wakes up:
-  // the same six hours that the pause covers. A per-model rate limit is.
-  const cooldownMs = exhausted ? RESOURCE_PAUSE_MS : 30 * 60_000;
-  state[model] = { until: Date.now() + cooldownMs, at: new Date().toISOString() };
+  // A limit cools the model for the reset time OpenCode reports, or six hours
+  // when it reports none. A timeout is not a limit, so it gets a short cooldown.
+  const timedOut = !exhausted && (signals.includes("timed out") || signals.includes("timeout"));
+  const cooldownMs = timedOut ? 30 * 60_000 : (resetHintMs(signals) ?? RESOURCE_PAUSE_MS);
+  // Go's allowance is shared by every opencode-go model, so a Go limit cools
+  // the whole provider. Anything else cools just the model that failed.
+  const key = exhausted && goScope(signals) ? "opencode-go/*" : model;
+  state[key] = {
+    until: Date.now() + cooldownMs,
+    at: new Date().toISOString(),
+    reason: exhausted ?? (timedOut ? "timeout" : "rate limit"),
+  };
   writeFileSync(path, JSON.stringify(state, null, 2));
   return true;
+}
+
+/** Whether a failure is about the shared OpenCode Go allowance. */
+function goScope(signals) {
+  return signals.includes("opencode go") || signals.includes("go usage limit");
+}
+
+/**
+ * Read a reset time from a provider's limit message, if it gives one.
+ *
+ * Understands `retry-after: <seconds>`, `try again in <n> <unit>` and
+ * `resets in <n> <unit>`. Returns null when the message has no such hint, so
+ * the caller falls back to the default. Capped at seven days as a sanity bound.
+ *
+ * @param {string} signals lowercased failure text
+ * @returns {number|null}
+ */
+export function resetHintMs(signals = "") {
+  const text = String(signals).toLowerCase();
+  const retryAfter = text.match(/retry-after\W{0,3}(\d+)/);
+  if (retryAfter) return clampMs(Number(retryAfter[1]) * 1000);
+  const unit = {
+    second: 1_000, seconds: 1_000, sec: 1_000, s: 1_000,
+    minute: 60_000, minutes: 60_000, min: 60_000, m: 60_000,
+    hour: 3_600_000, hours: 3_600_000, hr: 3_600_000, h: 3_600_000,
+    day: 86_400_000, days: 86_400_000, d: 86_400_000,
+  };
+  const relative = text.match(/(?:try again in|resets? in|retry in|available in)\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/);
+  if (relative) return clampMs(Number(relative[1]) * unit[relative[2]]);
+  return null;
+}
+
+function clampMs(ms) {
+  return Math.min(Math.max(ms, 1_000), 7 * 86_400_000);
+}
+
+/** Whether a candidate is excluded by a model id or a provider-wide cooldown. */
+function isExcluded(candidate, exclude) {
+  if (exclude.has(candidate)) return true;
+  const provider = candidate.slice(0, candidate.indexOf("/"));
+  return exclude.has(`${provider}/*`);
 }
 
 /**
@@ -384,15 +432,62 @@ export async function reportCooldown(model, err = {}) {
  * @returns {Promise<string[]>}
  */
 export async function cooledDown() {
-  const { readFileSync } = await import("node:fs");
+  return Object.keys(activeCooldowns());
+}
+
+/** Cooldown entries that have not expired yet, keyed by model or `provider/*`. */
+function activeCooldowns() {
   const path = new URL("./.state/cooldowns.json", import.meta.url);
   try {
     const state = JSON.parse(readFileSync(path, "utf8"));
     const now = Date.now();
-    return Object.entries(state)
-      .filter(([, v]) => (v.until ?? 0) > now)
-      .map(([k]) => k);
+    return Object.fromEntries(Object.entries(state).filter(([, v]) => (v.until ?? 0) > now));
   } catch {
-    return [];
+    return {};
   }
+}
+
+/**
+ * When the first active cooldown among these candidates expires, so the
+ * harness can wait for it instead of retrying every few minutes.
+ *
+ * @param {string[]} candidates model ids to consider (tool-capable tiers)
+ * @returns {number|null} epoch milliseconds, or null when nothing is cooling
+ */
+export function cooldownEndsAt(candidates = []) {
+  const active = activeCooldowns();
+  const ends = candidates
+    .map((c) => {
+      const provider = c.slice(0, c.indexOf("/"));
+      return [active[c], active[`${provider}/*`]].filter(Boolean).map((e) => e.until);
+    })
+    .flat();
+  return ends.length > 0 ? Math.min(...ends) : null;
+}
+
+/** Every tool-capable candidate, in preference order. */
+export function toolCandidates() {
+  return TIERS.filter((t) => t.tools).flatMap((t) => t.candidates);
+}
+
+/**
+ * Compare the curated candidate list with what OpenCode reports today.
+ *
+ * Reports two kinds of drift: curated ids that no longer exist (they are being
+ * skipped silently), and newly listed OpenCode Go or free OpenCode models that
+ * are not in the list yet. It never adds anything itself: a new model has not
+ * been checked for tool use, and the list is a maintainer's preference.
+ *
+ * @param {Array<{full: string}>} discovered output of discoverModels()
+ * @returns {{stale: string[], added: string[]}}
+ */
+export function checkCandidateList(discovered = []) {
+  const live = new Set(discovered.map((m) => m.full));
+  const curated = new Set(toolCandidates());
+  const stale = [...curated].filter((c) => !live.has(c)).sort();
+  const added = [...live]
+    .filter((id) => !curated.has(id))
+    .filter((id) => id.startsWith("opencode-go/") || (id.startsWith("opencode/") && /free|big-pickle/.test(id)))
+    .sort();
+  return { stale, added };
 }
