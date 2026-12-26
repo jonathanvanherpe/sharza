@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jonathanvanherpe/sharza/internal/engine/gnutella"
 	"github.com/jonathanvanherpe/sharza/internal/role"
 )
 
@@ -81,11 +82,12 @@ type Config struct {
 	// without a hand-maintained peer list. Each must be an http(s) URL.
 	GnutellaCaches []string `json:"gnutella_caches"`
 
-	// GnutellaKHLHosts lists host:port endpoints of G2 KHL / `ukhl:`
-	// host caches. Each is queried once at startup for host addresses,
-	// exactly like GnutellaCaches, and every host it returns is fed into
-	// the same dial machinery. Endpoints are supplied as host:port; no
-	// `ukhl:` URL resolution happens here.
+	// GnutellaKHLHosts lists G2 KHL endpoints (UDP host caches), each either
+	// a bare host:port or the `ukhl:host[:port]` URI form. The URI form is
+	// validated by the engine's ParseKHLEndpoint, the same parser the dial
+	// path uses. Each is queried once at startup for host addresses, exactly
+	// like GnutellaCaches, and every host it returns is fed into the same
+	// dial machinery. Polling of the `U|` cache URLs is not done here.
 	GnutellaKHLHosts []string `json:"gnutella_khl_hosts"`
 
 	// Ed2kServers lists host:port addresses of eDonkey servers the engine
@@ -233,7 +235,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	for i, addr := range c.GnutellaKHLHosts {
-		if err := validateAddr(fmt.Sprintf("gnutella_khl_hosts[%d]", i), addr, true); err != nil {
+		if err := validateKHLEndpoint(fmt.Sprintf("gnutella_khl_hosts[%d]", i), addr); err != nil {
 			return err
 		}
 	}
@@ -273,6 +275,28 @@ func validateAddr(field, addr string, requireHost bool) error {
 		return fmt.Errorf("%s %q has a port of %q, not a number in 0..65535", field, addr, port)
 	}
 	return nil
+}
+
+// validateKHLEndpoint checks one gnutella_khl_hosts entry. The Shareaza
+// `ukhl:host[:port]` URI form is judged by the engine's own ParseKHLEndpoint,
+// so config and dial path cannot disagree about what is valid. A bare entry
+// keeps the host:port rule of the peer list (a portless bare host is a typo
+// here, not a default), which is why it does not go through the engine parser.
+func validateKHLEndpoint(field, raw string) error {
+	s := strings.TrimSpace(raw)
+	if len(s) >= len("ukhl:") && strings.EqualFold(s[:len("ukhl:")], "ukhl:") {
+		if _, ok := gnutella.ParseKHLEndpoint(raw); !ok {
+			return fmt.Errorf("%s %q is not a valid ukhl:host[:port] endpoint (port 1..65535, default 6346)", field, raw)
+		}
+		return nil
+	}
+	// A URL-shaped entry such as http://host:6346 splits cleanly on its last
+	// colon, so validateAddr would accept it and the engine would dial a
+	// mangled host. Name the mistake instead.
+	if strings.Contains(s, "://") {
+		return fmt.Errorf("%s %q has a URL scheme; use host:port or ukhl:host[:port]", field, raw)
+	}
+	return validateAddr(field, raw, true)
 }
 
 // validateURL checks that a setting is an absolute http(s) URL with a
