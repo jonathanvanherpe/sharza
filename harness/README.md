@@ -20,9 +20,9 @@ node harness/sharza-dev.mjs --test-notify # send one real notification
 
 State lives in `harness/.state/` and is gitignored.
 
-A cycle that fails on an exhausted OpenCode allowance pauses the harness for six
-hours (`pausedUntil` in state) instead of letting the service loop spawn another
-agent every five minutes; see *Model routing* below.
+A cycle that hits a provider limit cools that model for six hours, or for the
+reset time the provider gives, and the next cycle uses another free model; see
+*Model routing* below.
 
 ## One cycle
 
@@ -80,13 +80,20 @@ check time and lock contents.
 
 ## Model routing
 
-`router.mjs` discovers models at runtime via `opencode models` rather than
-hardcoding a list, because ids and availability change.
+`router.mjs` discovers models at runtime via `opencode models`. Ids that are
+not listed are skipped, so a stale entry in the candidate list is harmless but
+silent. Once a week the harness compares the list with what OpenCode reports
+and sends one low-priority notification if ids have gone or new free/Go models
+have appeared. It never adds a model itself: a new model has not been checked
+for tool use.
+
+Free comes first. OpenCode Go subscription models count as free, as do the
+free OpenCode models. Google is the last fallback.
 
 | tier | tools | candidate order |
 | --- | --- | --- |
-| `strong` | yes | Go Haiku 5.5, then Go DeepSeek/MiMo/GLM flash and other Go models; non-Go fallbacks last |
-| `fast` | yes | free Go MiniMax/Beam/LongCat, then low-cost Go flash models; non-Go fallbacks last |
+| `strong` | yes | Go models (Haiku 5.5, DeepSeek, MiMo, GLM, GPT), then `opencode/big-pickle`, then free OpenCode models, then Google |
+| `fast` | yes | Go models (MiniMax, LongCat, MiMo, DeepSeek, GLM), then free OpenCode models, then Google |
 | `local-weak` | **no** | Ollama models |
 
 Which tier is tried first depends on the brief. `classifyDifficulty()` scores
@@ -95,50 +102,30 @@ starts at `fast`, a `normal` one starts at `strong`, and both climb only when
 the preferred tier is unreachable. The classifier is deliberately conservative
 and can be overridden with `SHARZA_DIFFICULTY=easy|normal`.
 
-The Go candidates are ordered by task difficulty and current model availability.
-OpenCode enforces the Go plan's model-specific usage allowances; on a per-model
-quota failure, the affected model is cooled down for 30 minutes and the next
-cycle tries the next available candidate. The harness does not read or predict
-live allowance balances. Non-Go providers, including Google, are only
-configured as last-resort fallbacks. Project subagents inherit the routed model
-rather than pinning themselves to a separate provider.
-
 `local-weak` is marked tool-free on purpose. The local models are weak at tool
 use and will report having edited files they never touched. Handing one an
 edit task produces a confident, broken result; it is only ever selected for
 work routed with `needsTools: false`, where it is preferred because it is free.
 
-There is no spending cap. Quota is a rate limit to ride, not a budget to
-enforce; on a 429 or equivalent the model goes into a 30-minute cooldown in
-`harness/.state/cooldowns.json` and the next cycle routes around it. The cycle
-records that cooldown itself: when a build run fails, `reportCooldown()` scans
-the run's stderr and the tail of stdout (opencode reports provider errors as
-JSON events there) and writes the entry if the failure looks quota-shaped.
+### Limits and cooldowns
 
-Exhausting the plan's allowance is different, and is the one case that stops
-the harness rather than routing around it. Every candidate spends the same
-allowance, so walking the tier list would buy one failed agent per candidate to
-learn the same thing. `resourceExhaustion()` recognises the wall
-(`Go usage limit exceeded`, `usage limit reached`, `RESOURCE_EXHAUSTED`, the
-Console budget wording, and a watchdog kill on a run that answered nothing at
-all) and `sharza-dev.mjs` records `pausedUntil: now + 6h` in
-`harness/.state/state.json` and notifies once with an `opencodemobile://`
-deep link, so a tap on the notification opens the run that just died instead of
-a generic error. The next `--once` blocks at the top of `main()` for the
-remainder instead of selecting a task, so the service loop keeps running with
-no agents against an empty allowance. The pause is in state rather than in
-memory so it survives a service restart, and `--status` shows the time left.
-`--dry-run` and `--task` are explicit human runs: they report the pause and
-proceed, and leave it in place so inspecting the harness does not cancel the
-wait the loop is honouring.
+When a run fails on a limit, the harness records a cooldown in
+`harness/.state/cooldowns.json` and the next cycle routes around it. A limit
+(429, rate limit, quota, usage limit) cools the model for the reset time the
+provider reports (`retry-after`, `try again in`, `resets in`), or **six hours**
+when it reports none. A timeout is not a limit and cools for 30 minutes.
 
-A notification that includes a session deep link (`opencodemobile://session/<id>?project=...`) so a tap on the notification opens the run that just died. The next `--once` blocks at the
-top of `main()` for the remainder instead of selecting a task, so the service
-loop keeps running with no agents against an empty allowance. The pause is in
-state rather than in memory so it survives a service restart, and `--status`
-shows the time left. `--dry-run` and `--task` are explicit human runs: they
-report the pause and proceed, and leave it in place so inspecting the harness
-does not cancel the wait the loop is honouring.
+A Go limit cools the whole provider (`opencode-go/*`), because the Go allowance
+is shared by every Go model. Any other limit cools only the model that failed.
+The harness no longer pauses everything on a limit.
+
+When every tool-capable candidate is cooling, the cycle does not start. It
+sleeps until the first cooldown ends, with no model calls, and notifies once.
+Routing happens before the branch is created, so a waiting cycle leaves no
+empty branch behind. If no candidate is cooling and none is reachable, the
+harness notifies urgently and stops, as before.
+
+`--status` shows the cooldowns and any debounce in progress.
 
 ## Permissions
 

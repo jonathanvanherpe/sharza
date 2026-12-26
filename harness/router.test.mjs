@@ -161,7 +161,7 @@ test("a watchdog kill only counts as exhaustion when the run answered nothing", 
 
 test("an exhaustion failure cools the model for the same six hours as the pause", async () => {
   const model = "opencode/quota-test";
-  await reportCooldown(model, { stderr: "AI.Error: Go usage limit exceeded" });
+  await reportCooldown(model, { stderr: "AI.Error: usage limit reached" });
 
   const until = JSON.parse(readFileSync(COOLDOWN, "utf8"))[model].until;
   const hours = (until - Date.now()) / 3_600_000;
@@ -219,7 +219,7 @@ test("a watchdog kill only counts as exhaustion when the run answered nothing", 
 
 test("an exhaustion failure cools the model for the same six hours as the pause", async () => {
   const model = "opencode/quota-test";
-  await reportCooldown(model, { stderr: "AI.Error: Go usage limit exceeded" });
+  await reportCooldown(model, { stderr: "AI.Error: usage limit reached" });
 
   const until = JSON.parse(readFileSync(COOLDOWN, "utf8"))[model].until;
   const hours = (until - Date.now()) / 3_600_000;
@@ -228,4 +228,40 @@ test("an exhaustion failure cools the model for the same six hours as the pause"
     `an exhausted quota should cool the model for ~6h, got ${hours.toFixed(2)}h`,
   );
   assert.equal(RESOURCE_PAUSE_MS, 6 * 3_600_000);
+});
+
+test("a Go usage limit cools every opencode-go model, not one", async () => {
+  await reportCooldown("opencode-go/claude-haiku-5-5", { stderr: "AI.Error: Free usage limit reached. This workspace has OpenCode Go" });
+  const state = JSON.parse(readFileSync(COOLDOWN, "utf8"));
+  assert.ok(state["opencode-go/*"], "a Go-wide cooldown is recorded");
+  const cooled = await cooledDown();
+  assert.ok(cooled.includes("opencode-go/*"));
+  const { route: pick } = await import("./router.mjs");
+  const chosen = await pick({ needsTools: true, difficulty: "normal", exclude: cooled });
+  assert.ok(!chosen.model || !chosen.model.startsWith("opencode-go/"), `a Go model was routed while cooling: ${chosen.model}`);
+});
+
+test("a provider's own reset time is used instead of the six hour default", async () => {
+  const model = "opencode/reset-hint-test";
+  await reportCooldown(model, { stderr: "usage limit reached, try again in 45 minutes" });
+  const hours = (JSON.parse(readFileSync(COOLDOWN, "utf8"))[model].until - Date.now()) / 3_600_000;
+  assert.ok(hours > 0.7 && hours <= 0.75, `expected ~45m, got ${hours.toFixed(2)}h`);
+});
+
+test("reset hints are read from common provider wordings", async () => {
+  const { resetHintMs } = await import("./router.mjs");
+  assert.equal(resetHintMs("retry-after: 120"), 120_000);
+  assert.equal(resetHintMs("try again in 2 hours"), 2 * 3_600_000);
+  assert.equal(resetHintMs("resets in 30 seconds"), 30_000);
+  assert.equal(resetHintMs("usage limit reached"), null);
+  assert.equal(resetHintMs("try again in 9999 days"), 7 * 86_400_000);
+});
+
+test("the weekly list check reports stale and newly listed free models, and never adds", async () => {
+  const { checkCandidateList, toolCandidates } = await import("./router.mjs");
+  const live = toolCandidates().filter((id) => id !== "opencode/big-pickle").map((full) => ({ full }));
+  live.push({ full: "opencode-go/brand-new-model" }, { full: "google/gemini-9-new" });
+  const { stale, added } = checkCandidateList(live);
+  assert.deepEqual(stale, ["opencode/big-pickle"]);
+  assert.deepEqual(added, ["opencode-go/brand-new-model"]);
 });
