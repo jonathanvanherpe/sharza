@@ -9,6 +9,12 @@
 // those briefs and writes failure notifications that say *why* the agent did
 // no work and *what to do* about it.
 
+/** Review notifications link to the PR when there is one, else the session. */
+export function notificationLink({ prUrl, sessionID, deepLink }) {
+  if (prUrl) return prUrl;
+  return sessionID && deepLink ? deepLink(sessionID) : undefined;
+}
+
 /** Collapse a model's answer into a short, readable explanation. */
 export function summarizeAgentText(text, maxChars = 1200) {
   const clean = String(text ?? "")
