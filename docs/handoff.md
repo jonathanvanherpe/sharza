@@ -174,9 +174,26 @@ strings naively.
 
 The host filter drops malformed/out-of-range `host:port`, unspecified
 addresses (`0.0.0.0`, `::`) and loopback addresses (`127.0.0.1`, `::1`,
-`localhost`). `U|` URLs are parsed and kept but not yet polled, and `I|`
-values (e.g. `AccessPeriod`) are logged and kept but nothing paces on them
-yet.
+`localhost`). `U|` URLs are parsed, and the ones a configured cache lists are
+polled one hop deep (see "U| polling" below). `I|` values (e.g.
+`AccessPeriod`) are logged and kept but nothing paces on them yet.
+
+### U| polling: one hop, capped, http(s) only
+
+`pollCacheURLs` in `webcache.go` fetches the caches a configured cache
+names in `U|` lines, through the same `fetchHosts` and loopback policy as a
+configured cache. Its hosts go through the same `startDial`, after the
+configured cache's own hosts, so one address still gets one dial loop. The
+limits are constants: `maxPollHops = 1` (a polled cache's own `U|` lines are
+not followed), `maxPolledCaches = 4` fetches per level, a `visited` set so a
+self-listing cache or a mutual pair costs one request each, and only `http` /
+`https` URLs. Nothing is polled unless a configured cache returned the URL,
+and `gnutella_caches` still defaults to empty. Covered by httptest tests and
+by an engine test asserting one connection for a host found only through a
+polled cache. Mutation-checked: removing the scheme check turns
+`TestPollCacheURLsRejectsNonHTTPScheme` red, and removing the hop guard turns
+`TestPollCacheURLsDepthOne` red. A live fetch against
+`midian.jayl.de/g2/gwc.php` was not run as part of this slice.
 
 ### The live ultrapeers need `Accept-Encoding: deflate`, and the caches answer per network
 
@@ -365,8 +382,8 @@ cache has a reason to hand out `127.0.0.1`.
 
 ### Bootstrap scope deliberately not taken
 
-Out of scope for this item, each its own piece of work: polling the `U|`
-cache URLs the fetches return, pacing on the `I|` values, persisting fetched
+Out of scope for this item, each its own piece of work: transitive `U|`
+polling beyond one hop (deliberately capped, see above), pacing on the `I|` values, persisting fetched
 hosts to the store (a restart re-fetches instead), submitting our own
 address to a cache, the UDP host cache (`uhc:`), and G2 discovery via the
 KHL / `ukhl:` packets. The `net=gnutella` fetch is now done as well and

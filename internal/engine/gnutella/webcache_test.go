@@ -407,6 +407,250 @@ func TestEngineDialsCacheFetchedPeer(t *testing.T) {
 	}
 }
 
+// countedBody is serveBody that also counts every request it receives,
+// so a test can prove a cache was or was not fetched.
+func countedBody(t *testing.T, body string) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Query().Get("get") == "1" {
+			return
+		}
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// quietLogf discards poll log lines in tests that only check results.
+func quietLogf(string, ...any) {}
+
+// TestPollCacheURLsYieldsHosts: a configured cache lists a second cache
+// by U|, and the second cache's hosts are returned for dialing.
+func TestPollCacheURLsYieldsHosts(t *testing.T) {
+	polled, _ := countedBody(t, "H|8.8.8.8:6346|5\n")
+	root := serveBody(t, "U|"+polled.URL+"\n")
+
+	res, err := FetchHosts(context.Background(), root.URL)
+	if err != nil {
+		t.Fatalf("FetchHosts: %v", err)
+	}
+	got := pollCacheURLs(context.Background(), map[string]bool{root.URL: true},
+		res.URLs, 1, false, quietLogf)
+	if len(got.Hosts) != 1 || got.Hosts[0] != (CacheHost{Addr: "8.8.8.8:6346", Seen: 5}) {
+		t.Fatalf("polled hosts = %+v, want [8.8.8.8:6346 seen 5]", got.Hosts)
+	}
+}
+
+// TestPollCacheURLsRejectsNonHTTPScheme: only http and https U| URLs are
+// followed. ftp and file lines are dropped by the parser and, even when
+// handed to the poller directly, cost no request and yield no hosts.
+func TestPollCacheURLsRejectsNonHTTPScheme(t *testing.T) {
+	const body = "U|ftp://cache.example.org/gwc.php|1\n" +
+		"U|file:///etc/passwd|2\n" +
+		"U|gopher://cache.example.org/|3\n" +
+		"U|javascript:alert(1)|4\n"
+	root := serveBody(t, body)
+	res, err := FetchHosts(context.Background(), root.URL)
+	if err != nil {
+		t.Fatalf("FetchHosts: %v", err)
+	}
+	if len(res.URLs) != 0 {
+		t.Fatalf("urls = %v, want every non-http(s) U| line dropped", res.URLs)
+	}
+
+	direct := pollCacheURLs(context.Background(), map[string]bool{},
+		[]string{"ftp://cache.example.org/gwc.php", "file:///etc/passwd"}, 1, false, quietLogf)
+	if len(direct.Hosts) != 0 {
+		t.Errorf("poller produced hosts from non-http URLs: %+v", direct.Hosts)
+	}
+}
+
+// TestPollCacheURLsFiltersLoopback: a polled cache is a cache like any
+// other, so loopback and unspecified hosts it returns are dropped unless
+// the test-only policy allows loopback.
+func TestPollCacheURLsFiltersLoopback(t *testing.T) {
+	polled, _ := countedBody(t, "H|127.0.0.1:6346|1\n"+
+		"H|[::1]:6346|1\n"+
+		"H|0.0.0.0:6346|1\n"+
+		"H|localhost:6346|1\n"+
+		"H|8.8.8.8:6346|1\n")
+
+	got := pollCacheURLs(context.Background(), map[string]bool{},
+		[]string{polled.URL}, 1, false, quietLogf)
+	if len(got.Hosts) != 1 || got.Hosts[0].Addr != "8.8.8.8:6346" {
+		t.Fatalf("polled hosts = %+v, want only 8.8.8.8:6346", got.Hosts)
+	}
+}
+
+// TestPollCacheURLsCapsFetches: a cache listing more U| URLs than
+// maxPolledCaches makes exactly maxPolledCaches fetches, the first ones
+// listed, and no more.
+func TestPollCacheURLsCapsFetches(t *testing.T) {
+	n := maxPolledCaches + 6
+	urls := make([]string, 0, n)
+	hits := make([]*atomic.Int64, 0, n)
+	for i := 0; i < n; i++ {
+		srv, h := countedBody(t, fmt.Sprintf("H|10.1.%d.1:6346|1\n", i))
+		urls = append(urls, srv.URL)
+		hits = append(hits, h)
+	}
+
+	got := pollCacheURLs(context.Background(), map[string]bool{}, urls, 1, false, quietLogf)
+
+	fetched := 0
+	for i, h := range hits {
+		want := int64(0)
+		if i < maxPolledCaches {
+			want = int64(1 + len(cacheNets))
+		}
+		if h.Load() != want {
+			t.Errorf("polled cache %d: %d request(s), want %d", i, h.Load(), want)
+		}
+		if h.Load() > 0 {
+			fetched++
+		}
+	}
+	if fetched != maxPolledCaches {
+		t.Errorf("fetched %d caches, want the cap of %d", fetched, maxPolledCaches)
+	}
+	if len(got.Hosts) != maxPolledCaches {
+		t.Errorf("hosts = %d, want one per fetched cache (%d)", len(got.Hosts), maxPolledCaches)
+	}
+}
+
+// TestPollCacheURLsSelfReferenceTerminates: a cache that lists its own
+// URL, and two caches that list each other, must terminate, and each
+// cache is fetched at most once.
+func TestPollCacheURLsSelfReferenceTerminates(t *testing.T) {
+	var selfURL string
+	self := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("get") == "1" {
+			return
+		}
+		fmt.Fprintf(w, "U|%s|1\nH|8.8.8.8:6346|1\n", selfURL)
+	}))
+	t.Cleanup(self.Close)
+	selfURL = self.URL
+
+	// A and B list each other; B also has a host.
+	var aURL, bURL string
+	var bHits atomic.Int64
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("get") == "1" {
+			return
+		}
+		fmt.Fprintf(w, "U|%s|1\nH|7.7.7.7:6346|1\n", bURL)
+	}))
+	t.Cleanup(a.Close)
+	aURL = a.URL
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bHits.Add(1)
+		if r.URL.Query().Get("get") == "1" {
+			return
+		}
+		fmt.Fprintf(w, "U|%s|1\nH|6.6.6.6:6346|1\n", aURL)
+	}))
+	t.Cleanup(b.Close)
+	bURL = b.URL
+
+	// Self-listing: the origin is visited, so nothing is fetched and no
+	// loop forms.
+	res, err := FetchHosts(context.Background(), selfURL)
+	if err != nil {
+		t.Fatalf("FetchHosts(self): %v", err)
+	}
+	got := pollCacheURLs(context.Background(), map[string]bool{selfURL: true},
+		res.URLs, 1, false, quietLogf)
+	if len(got.Hosts) != 0 {
+		t.Errorf("self-listing cache yielded polled hosts %+v, want none", got.Hosts)
+	}
+
+	// Mutual listing from A: B is fetched once; B's U| back to A is at
+	// hop 2 and A is visited, so neither is fetched again.
+	res, err = FetchHosts(context.Background(), aURL)
+	if err != nil {
+		t.Fatalf("FetchHosts(a): %v", err)
+	}
+	got = pollCacheURLs(context.Background(), map[string]bool{aURL: true},
+		res.URLs, 1, false, quietLogf)
+	if len(got.Hosts) != 1 || got.Hosts[0].Addr != "6.6.6.6:6346" {
+		t.Fatalf("mutual polled hosts = %+v, want [6.6.6.6:6346]", got.Hosts)
+	}
+	if n := bHits.Load(); n != int64(1+len(cacheNets)) {
+		t.Errorf("B received %d request(s), want exactly one fetch (%d)", n, 1+len(cacheNets))
+	}
+}
+
+// TestPollCacheURLsDepthOne: the caches a configured cache lists are
+// polled, and the caches *they* list are not. A -> B -> C: B's host is
+// returned, C is never requested.
+func TestPollCacheURLsDepthOne(t *testing.T) {
+	cSrv, cHits := countedBody(t, "H|9.9.9.9:6346|1\n")
+	bSrv, bHits := countedBody(t, "U|"+cSrv.URL+"|1\nH|7.7.7.7:6346|1\n")
+	aSrv := serveBody(t, "U|"+bSrv.URL+"|1\n")
+
+	res, err := FetchHosts(context.Background(), aSrv.URL)
+	if err != nil {
+		t.Fatalf("FetchHosts(a): %v", err)
+	}
+	got := pollCacheURLs(context.Background(), map[string]bool{aSrv.URL: true},
+		res.URLs, 1, false, quietLogf)
+
+	if bHits.Load() == 0 {
+		t.Fatal("B (listed by A) was never polled")
+	}
+	if len(got.Hosts) != 1 || got.Hosts[0].Addr != "7.7.7.7:6346" {
+		t.Errorf("polled hosts = %+v, want only B's 7.7.7.7:6346", got.Hosts)
+	}
+	if n := cHits.Load(); n != 0 {
+		t.Errorf("C (listed by B, two hops from A) received %d request(s), want none", n)
+	}
+}
+
+// TestEngineDialsUPolledPeerOnce: the host lives only behind a U| cache.
+// The configured cache lists a second cache by U|, that cache lists the
+// engine's target, and the target must get exactly one connection from
+// the source: one dial loop, not one per cache that mentions it.
+func TestEngineDialsUPolledPeerOnce(t *testing.T) {
+	target, _ := startEngine(t, Options{
+		KeepAliveInterval: time.Hour,
+		IdleTimeout:       10 * time.Second,
+	})
+
+	polled, polledHits := countedBody(t, fmt.Sprintf("H|%s|1700000000\n", target.Addr().String()))
+	root := serveBody(t, "U|"+polled.URL+"|1\n")
+
+	src, _ := startEngine(t, Options{
+		Caches:             []string{root.URL},
+		cacheAllowLoopback: true,
+		KeepAliveInterval:  time.Hour,
+		IdleTimeout:        10 * time.Second,
+	})
+
+	deadline := time.Now().Add(testDeadline)
+	for peerCount(src) == 0 || peerCount(target) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("U|-polled peer never dialed: src peers=%d, target peers=%d, polled fetches=%d",
+				peerCount(src), peerCount(target), polledHits.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if polledHits.Load() == 0 {
+		t.Fatal("the engine never polled the U| cache")
+	}
+	// A second dial loop would open a second connection to the target
+	// and show up here; let any such connection land before counting.
+	time.Sleep(300 * time.Millisecond)
+	if n := peerCount(target); n != 1 {
+		t.Errorf("target peer count = %d, want 1 (one dial loop per address)", n)
+	}
+	if n := peerCount(src); n != 1 {
+		t.Errorf("src peer count = %d, want 1", n)
+	}
+}
+
 // peerCount reports how many peer connections an engine holds. It reads
 // the engine's own bookkeeping, which is only reachable because the
 // tests live in the package.

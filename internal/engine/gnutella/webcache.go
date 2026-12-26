@@ -57,6 +57,18 @@ const (
 	// populations that must not evict each other to stay under it.
 	maxCacheHosts = 64
 
+	// maxPolledCaches caps how many U| URLs one level of polling fetches.
+	// The U| lines come from a cache, which is untrusted, and each one
+	// is a request to a third-party server; real caches list a handful
+	// of peers, so this bounds the fan-out without truncating them.
+	maxPolledCaches = 4
+
+	// maxPollHops is how far U| polling reaches from a configured cache.
+	// At 1, the caches a configured cache lists are fetched and the caches
+	// they list are not. Transitive polling would let one operator-chosen
+	// cache steer the daemon across the whole cache graph.
+	maxPollHops = 1
+
 	// cacheClientID is the client= query parameter: a four-part version
 	// and the client name, which is the shape the gweb3/4octets family
 	// requires before it will answer at all.
@@ -160,6 +172,45 @@ func fetchHosts(ctx context.Context, rawURL string, allowLoopback bool) (CacheRe
 		return CacheResult{}, fmt.Errorf("gnutella: webcache %s: %w", rawURL, errors.Join(errs...))
 	}
 	return merged, nil
+}
+
+// pollCacheURLs fetches the caches named by the U| lines of a response
+// and returns the hosts they serve, as a hosts-only result. hop is 1 for
+// the URLs a configured cache listed. A polled cache's own U| lines are
+// followed only while hop does not exceed maxPollHops, so at the default
+// they are never followed.
+//
+// visited holds every URL already fetched or already treated as the
+// origin, so a cache that lists itself, or two that list each other,
+// costs one request each. Non-http(s) URLs are skipped without a
+// request. At most maxPolledCaches URLs are fetched per level. A polled
+// cache that fails is logged and skipped, like a configured one, and its
+// hosts get the same loopback filter as a configured cache's (allowLoopback).
+func pollCacheURLs(ctx context.Context, visited map[string]bool, urls []string, hop int, allowLoopback bool, logf func(format string, args ...any)) CacheResult {
+	var hosts CacheResult
+	if hop > maxPollHops {
+		return hosts
+	}
+	fetched := 0
+	for _, u := range urls {
+		if fetched >= maxPolledCaches {
+			break
+		}
+		if visited[u] || !isHTTPURL(u) {
+			continue
+		}
+		visited[u] = true
+		fetched++
+		res, err := fetchHosts(ctx, u, allowLoopback)
+		if err != nil {
+			logf("cache %s (polled): %v", u, err)
+			continue
+		}
+		logf("cache %s (polled): %d host(s)", u, len(res.Hosts))
+		mergeCacheResult(&hosts, CacheResult{Hosts: res.Hosts})
+		mergeCacheResult(&hosts, pollCacheURLs(ctx, visited, res.URLs, hop+1, allowLoopback, logf))
+	}
+	return hosts
 }
 
 // checkCacheURL rejects anything that is not an absolute http(s) URL
