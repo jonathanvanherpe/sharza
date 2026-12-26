@@ -30,7 +30,7 @@ func TestServerAcceptConnRoundTrip(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer closeAfterDrain(conn)
 		e := New()
 		e.mu.Lock()
 		e.clientID = serverClientID
@@ -105,7 +105,7 @@ func TestServerAcceptConnNotFound(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer closeAfterDrain(conn)
 		e := New()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -147,7 +147,7 @@ func TestServerAcceptConnPackageLevel(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer closeAfterDrain(conn)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, _, _, err = ServeAcceptConn(ctx, conn, wantHash, "f.bin", wantData, New())
@@ -190,7 +190,7 @@ func TestServerAcceptConnIO(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer closeAfterDrain(conn)
 		e := New()
 		e.kadMu.Lock()
 		e.kadSelf = wantHash
@@ -201,14 +201,6 @@ func TestServerAcceptConnIO(t *testing.T) {
 		defer cancel()
 		_, _, _, err = e.ServeAcceptConnIO(ctx, conn, wantHash, "io.bin", wantData)
 		_ = err
-		// Close gracefully. Closing with unread client bytes still buffered
-		// makes the kernel send a reset, which can discard the payload the
-		// client has not read yet, so the test flaked under load.
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, _ = io.Copy(io.Discard, conn)
 	}()
 
 	e := New()
@@ -348,3 +340,17 @@ func TestServerAcceptConnPlainPipe(t *testing.T) {
 var _ = time.Second
 var _ = net.Listen
 var _ = context.Background
+
+// closeAfterDrain ends a TCP server connection the way a real peer does:
+// half-close, then read until the client closes. Closing with unread client
+// bytes still buffered makes the kernel send a reset, which can discard the
+// payload the client has not read yet. Several tests here flaked under load
+// for exactly that reason.
+func closeAfterDrain(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.Copy(io.Discard, conn)
+	_ = conn.Close()
+}
