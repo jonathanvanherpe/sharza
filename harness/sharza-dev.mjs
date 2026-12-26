@@ -41,6 +41,15 @@ import {
   humanReadableTitle,
   buildPrBody,
 } from "./pr.mjs";
+import {
+  INITIAL_WAIT_MS,
+  prSetKey,
+  nextWaitMs,
+  lockMatchesPRs,
+  loadParallelLock,
+  writeParallelLock,
+  clearParallelLock,
+} from "./pending.mjs";
 
 const exec = promisify(execFile);
 
@@ -378,7 +387,7 @@ async function main(argv) {
 
   let state = loadState();
   const pendingPRs = Array.isArray(state.pendingPRs) ? [...state.pendingPRs] : [];
-  let waitDelayMs = typeof state.waitDelayMs === "number" ? state.waitDelayMs : 60_000;
+  let waitDelayMs = typeof state.waitDelayMs === "number" ? state.waitDelayMs : INITIAL_WAIT_MS;
 
   if (args.has("--test-notify")) {
     const res = await notify("Sharza harness test notification. Nothing to do.", {
@@ -400,6 +409,20 @@ async function main(argv) {
     }
     const cooldown = await cooledDown();
     if (cooldown.length > 0) console.log(`in cooldown: ${cooldown.join(", ")}`);
+    const checkAt = Date.parse(state.nextPRCheckAt ?? "");
+    if (Number.isFinite(checkAt) && checkAt > Date.now()) {
+      console.log(
+        `pending PR check deferred until ${new Date(checkAt).toISOString()} ` +
+          `(${Math.round((checkAt - Date.now()) / 60000)}m left)`,
+      );
+    }
+    const lock = loadParallelLock();
+    if (lock) {
+      console.log(
+        `parallel decision lock: ${lock.decision} for PRs #${(lock.pendingPRs ?? []).join(", #")} ` +
+          `(recorded ${lock.at})`,
+      );
+    }
     return 0;
   }
 
@@ -442,7 +465,9 @@ async function main(argv) {
     remoteInfo = parseRemote(git(["remote", "get-url", "origin"]));
   }
 
-  // Refresh pending PR state: drop merged/closed ones and notify.
+  // Refresh pending PR state: drop merged/closed ones. This is a GitHub REST
+  // call, never a model call, so checking PR status costs no tokens.
+  const prKeyBefore = prSetKey(pendingPRs);
   if (remoteInfo && token && pendingPRs.length > 0) {
     const stillOpen = [];
     for (const pr of pendingPRs) {
@@ -463,9 +488,54 @@ async function main(argv) {
     if (stillOpen.length !== pendingPRs.length) {
       pendingPRs.length = 0;
       pendingPRs.push(...stillOpen);
-      waitDelayMs = 60_000;
-      saveState({ ...loadState(), pendingPRs, waitDelayMs });
     }
+  }
+
+  // A change in the set of pending PRs invalidates both the backoff and the
+  // cached parallel-work lock: a fresh independence decision is required.
+  if (prSetKey(pendingPRs) !== prKeyBefore) {
+    waitDelayMs = INITIAL_WAIT_MS;
+    clearParallelLock();
+    state = { ...loadState(), pendingPRs, waitDelayMs, nextPRCheckAt: null };
+    saveState(state);
+    console.log(
+      `pending PR set changed (${prKeyBefore || "none"} -> ${prSetKey(pendingPRs) || "none"}); ` +
+        "reset wait and cleared parallel lock",
+    );
+  }
+
+  // If the selector already found independent work for this exact PR set, the
+  // decision is cached in harness/.state/parallel-lock.json and reused without
+  // asking the model to re-evaluate the same PRs.
+  const parallelLock = loadParallelLock();
+  const parallelAllowed = pendingPRs.length > 0 && lockMatchesPRs(parallelLock, pendingPRs);
+  if (parallelAllowed) {
+    console.log(
+      `reusing parallel decision from ${parallelLock.at} for pending PR(s) #${prSetKey(pendingPRs)}`,
+    );
+  }
+
+  // 1. Select.
+  // Pending PRs debounce the harness: after a WAIT we do not run any model
+  // until nextPRCheckAt, which doubles on every WAIT up to one week. PR state
+  // itself is refreshed above via the GitHub API with no tokens spent, so this
+  // check happens before model discovery to keep a waiting cycle token-free.
+  const checkAtMs = Date.parse(state.nextPRCheckAt ?? "");
+  if (
+    pendingPRs.length > 0 &&
+    !forcedTask &&
+    !parallelAllowed &&
+    Number.isFinite(checkAtMs) &&
+    checkAtMs > Date.now()
+  ) {
+    const remaining = checkAtMs - Date.now();
+    console.log(
+      `pending PR(s) #${prSetKey(pendingPRs)}: debounced until ` +
+        `${new Date(checkAtMs).toISOString()} (${Math.round(remaining / 60000)}m left); ` +
+        "no model calls",
+    );
+    if (!dryRun) await sleep(remaining);
+    return 0;
   }
 
   // Pick a model up front so selection uses the same routed model as the
@@ -474,14 +544,10 @@ async function main(argv) {
   const initialRoute = await route({ needsTools: true, difficulty: "normal", exclude: initialExclude });
   const selectionModel = initialRoute.available ? initialRoute.model : undefined;
 
-  // 1. Select.
-  // If a PR is pending, tell the selector to only proceed when the next
-  // item is independent of it; otherwise have it say WAIT so we can sleep
-  // instead of re-deriving the same task.
   const pendingSummary = pendingPRs
     .map((pr) => `- #${pr.number}: ${pr.title ?? pr.task}`)
     .join("\n");
-  const selectionPrompt = pendingPRs.length > 0 && !forcedTask
+  const selectionPrompt = pendingPRs.length > 0 && !forcedTask && !parallelAllowed
     ? "There are pending pull requests:\n" + pendingSummary +
       "\n\nRun the /next-task command. If the selected item is independent of " +
       "ALL of them (no overlapping files, subsystems, protocol area, and no " +
@@ -546,10 +612,14 @@ async function main(argv) {
       return 1;
     }
     if (task === "WAIT") {
-      console.log(`next task is not independent of pending PR(s); waiting ${Math.round(waitDelayMs / 60000)}m`);
-      await sleep(waitDelayMs);
-      const nextDelay = Math.min(waitDelayMs * 2, 3_600_000);
-      saveState({ ...loadState(), pendingPRs, waitDelayMs: nextDelay });
+      const until = new Date(Date.now() + waitDelayMs).toISOString();
+      const nextDelay = nextWaitMs(waitDelayMs);
+      console.log(
+        `next task is not independent of pending PR(s); debouncing ` +
+          `${Math.round(waitDelayMs / 60000)}m until ${until} (next: ${Math.round(nextDelay / 60000)}m)`,
+      );
+      clearParallelLock();
+      saveState({ ...loadState(), pendingPRs, waitDelayMs: nextDelay, nextPRCheckAt: until });
       return 0;
     }
   }
@@ -557,6 +627,15 @@ async function main(argv) {
   const id = taskId();
   const branch = `agent/${id}-${slugify(task.split("\n")[0])}`;
   console.log(`\n=== cycle ${state.cycles + 1}: ${branch} ===\n${task}\n`);
+
+  if (!dryRun) {
+    if (pendingPRs.length > 0 && !parallelAllowed) {
+      writeParallelLock({ prs: pendingPRs, task, branch });
+    }
+    if (Number.isFinite(checkAtMs)) {
+      saveState({ ...loadState(), nextPRCheckAt: null });
+    }
+  }
 
   if (dryRun) {
     console.log(`(dry run: would branch ${branch})`);
@@ -796,7 +875,8 @@ async function main(argv) {
 
   if (pushed && prCreated && prNumber) {
     pendingPRs.push({ number: prNumber, url: prUrl, title, at: new Date().toISOString() });
-    waitDelayMs = 60_000;
+    waitDelayMs = INITIAL_WAIT_MS;
+    clearParallelLock();
   }
 
   const landed = pushed
@@ -812,6 +892,7 @@ async function main(argv) {
     lastResult: `branch ${branch} ${landed}${prUrl ? ` - ${prUrl}` : ""}`,
     pendingPRs,
     waitDelayMs,
+    nextPRCheckAt: null,
     history: [
       ...(state_.history ?? []),
       {

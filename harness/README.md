@@ -62,6 +62,22 @@ paths. The brief remains in the body as context. Verification stays in the
 harness's own hands: no agent-written claim about passing checks appears in
 the PR description.
 
+### Pending pull requests, debounce and parallel-work lock
+
+Open harness PRs are checked through the GitHub REST API, which costs no model
+tokens. When the selector says `WAIT` (the next roadmap item conflicts with a
+pending PR), the harness records `nextPRCheckAt` and sleeps until then without
+running any model. The wait doubles on every `WAIT`, from 1 minute up to **one
+week**, and resets when the set of pending PRs changes.
+
+The selector is allowed to start independent work in parallel. Once it has done
+so for a given set of pending PRs, `harness/.state/parallel-lock.json` records
+the decision (`parallel-allowed`), the PR numbers, and the task/branch that
+established it. While **only the same PRs** remain pending, the lock reuses that
+decision and skips the independence check; a PR opening, merging, or closing
+invalidates the lock and triggers a fresh check. `--status` prints the deferred
+check time and lock contents.
+
 ## Model routing
 
 `router.mjs` discovers models at runtime via `opencode models` rather than
@@ -165,5 +181,7 @@ the dependency is approved.
 - `router.mjs` — model discovery and routing
 - `pr.mjs` — code-change detection and human-readable PR titles/bodies
 - `pr.test.mjs` — guards the docs-only rule and the title fallback
+- `pending.mjs` — pending-PR backoff and parallel-work lock
+- `pending.test.mjs` — guards the backoff cap and lock invalidation
 - `ntfy.mjs` — notifications, IPv4-pinned
 - `github.mjs` — opens the pull request, IPv4-pinned
