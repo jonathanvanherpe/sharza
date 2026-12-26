@@ -16,7 +16,8 @@ Selection rules, in order:
    `human-gate: true` (and not `deferred: true`), do not start it. Post a
    question via ntfy describing the decision needed, and stop. The categories
    behind a human gate are privileged/netns code, new dependencies, licence
-   changes, schema migrations, and RPC surface changes.
+   changes, and schema migrations. RPC surface changes are allowed: no clients
+   depend on the RPC yet (maintainer decision 2026-12-26).
 2. **Finish before you start.** If an earlier phase's exit gate has unmet
    criteria, continue that phase. Do not open a new phase with an old one
    half-closed; the phases are ordered by verifiability for a reason.

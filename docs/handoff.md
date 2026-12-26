@@ -340,7 +340,7 @@ decisions from that slice are worth recording before the next one:
 
 Still out of scope from the brief, each its own slice: QUERY
 forwarding/horizon routing beyond the direct link, push and browse, wiring
-`Search` into the RPC surface (human gate), and the G2 tree codec / UDP
+`Search` into the RPC surface (approved 2026-12-26), and the G2 tree codec / UDP
 transceiver / KHL family.
 
 ### Should the daemon ship default `gnutella_caches`?
@@ -580,3 +580,11 @@ Left open, each a maintainer or follow-up decision:
   Shareaza's `DiscoveryServices.cpp` and `G2Packet.h` describe, not a live
   answer. Live verification against a 2026 `ukhl:` endpoint has not been done.
 - `U|` URL polling and default KHL endpoints stay out of scope, as before.
+
+### RPC surface changes approved (2026-12-26)
+
+The maintainer approved the RPC change required for job pause, resume and remove
+in the web UI and CLI, and lifted the RPC human gate going forward: there are
+no external clients depending on the RPC yet. `docs/ROADMAP.md`,
+`.opencode/command/next-task.md` and `harness/README.md` were updated so
+selection no longer stops at RPC surface changes.

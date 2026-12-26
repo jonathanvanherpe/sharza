@@ -168,7 +168,9 @@ These stop and ask via ntfy rather than proceeding:
 - network namespaces and other privileged code
 - new dependencies and any licence change
 - SQLite schema migrations
-- anything changing the RPC surface
+
+RPC surface changes are allowed: no external clients depend on the RPC yet
+(maintainer decision 2026-12-26).
 
 The SQLite driver (`modernc.org/sqlite`) is currently the open gate. `P0` uses
 a dependency-free JSON store so the control plane could be proven without it;

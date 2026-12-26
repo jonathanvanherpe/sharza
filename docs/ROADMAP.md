@@ -25,7 +25,10 @@ Categories held behind a human gate:
 - network namespace and other privileged code
 - dependency additions and any licence change
 - SQLite schema migrations
-- anything that changes the RPC surface (clients depend on it)
+
+Settled decision (2026-12-26): RPC surface changes are **not** gated. No external
+clients depend on the RPC yet, so the harness may add or change RPC methods
+freely (including job pause, resume and remove in the web UI and CLI).
 
 Settled decisions from the maintainer (2026-10-07): the BitTorrent engine may
 use `anacrolix/torrent` (MPL-2.0) behind the existing `internal/engine/bt`
