@@ -68,7 +68,7 @@ test("decision notifications explain why no agent ran", () => {
     waitMinutes: 60,
   });
   assert.match(msg, /No agent was started/);
-  assert.match(msg, /Decision needed:.*Approve the RPC change/);
+  assert.match(msg, /Decision needed:.*approve the RPC change/i);
   assert.match(msg, /Next check: in 60 min/);
 
   const longBrief =

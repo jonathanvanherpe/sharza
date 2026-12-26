@@ -781,6 +781,9 @@ async function main(argv) {
 
   const agentText = lastAssistantText(run.stdout).trim();
   const report = parseImplementationReport(agentText);
+  // Used by both the failure and success notifications, so declare it outside
+  // the failure branch.
+  const sid = run.sessionID ?? streamSessionID(run.stdout);
   const title = humanReadableTitle({ report, task, codeFiles: allChangedFiles, id });
 
   // A crashed agent is not a successful cycle even if its leftover changes
@@ -832,7 +835,6 @@ async function main(argv) {
     // One notification path, whether the agent died, verification failed, or
     // the cycle changed no code. A session deep link is attached when the
     // event stream reported one, so a tap opens the exact run.
-    const sid = run.sessionID ?? streamSessionID(run.stdout);
     if (sid) console.log(`sessionID=${sid} from stream; attaching OpenCode deep link`);
     if (exhausted) {
       await pauseForQuota({
