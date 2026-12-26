@@ -76,6 +76,7 @@
   .up { color: var(--ok); }
   .down { color: var(--bad); }
   .paused { color: var(--warn); }
+  .unverified { color: var(--warn); }
   .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
   #error { color: var(--bad); }
   button {
@@ -248,7 +249,7 @@ async function refresh() {
             <td>${esc(j.name)}</td>
             <td class="${j.state === 'completed' ? 'up' : j.state === 'failed' ? 'down' : j.state === 'paused' ? 'paused' : ''}">${esc(j.state)}</td>
             <td>${progress}</td>
-            <td class="${j.verified ? 'up' : 'down'}">${j.verified ? 'yes' : 'no'}</td>
+            <td class="${j.verification === 'verified' ? 'up' : 'unverified'}">${j.verification === 'verified' ? 'verified' : 'unverified'}</td>
             <td class="btn-cell">${buttons}</td>
           </tr>`;
         }).join('') + '</tbody></table>'
@@ -265,7 +266,7 @@ async function refresh() {
             <td>${esc(j.name)}</td>
             <td class="${j.state === 'completed' ? 'up' : j.state === 'failed' ? 'down' : j.state === 'paused' ? 'paused' : ''}">${esc(j.state)}</td>
             <td>${progress}</td>
-            <td class="${j.verified ? 'up' : 'down'}">${j.verified ? 'yes' : 'no'}</td>
+            <td class="${j.verification === 'verified' ? 'up' : 'unverified'}">${j.verification === 'verified' ? 'verified' : 'unverified'}</td>
           </tr>`;
         }).join('') + '</tbody></table>'
       : 'no transfers yet';

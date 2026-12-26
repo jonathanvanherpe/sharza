@@ -2,7 +2,28 @@
 
 package supervisor
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/jonathanvanherpe/sharza/internal/store"
+)
+
+// Verification states reported to clients in sharza.jobs.list.
+const (
+	VerificationVerified   = "verified"
+	VerificationUnverified = "unverified"
+)
+
+// verificationOf is the single place a job's verification state is decided
+// for reporting. A stored Verified flag is necessary but not sufficient: the
+// job's sources must also still be content-addressed, so a Gnutella-only job
+// reports unverified even if a stored flag somehow says otherwise.
+func verificationOf(j store.Job) string {
+	if j.Verified && allSourcesHashed(j.URIs) {
+		return VerificationVerified
+	}
+	return VerificationUnverified
+}
 
 // allSourcesHashed reports whether every URI carries a content hash, which is
 // the precondition for calling a job verified.

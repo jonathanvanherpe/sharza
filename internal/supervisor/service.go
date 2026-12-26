@@ -135,12 +135,26 @@ func (s *Service) roles(context.Context, json.RawMessage) (any, error) {
 	return RolesReply{Available: role.All(), Workers: role.WorkerRoles()}, nil
 }
 
+// JobView is a job as reported to clients. It embeds the stored job, so every
+// stored field is unchanged, and adds the supervisor's verification decision
+// so that clients never reclassify a job themselves.
+type JobView struct {
+	store.Job
+	// Verification is "verified" or "unverified", from verify.go. Unlike the
+	// embedded Verified flag, it is re-derived from the sources on every list.
+	Verification string `json:"verification"`
+}
+
 func (s *Service) jobsList(context.Context, json.RawMessage) (any, error) {
 	jobs, err := s.st.Jobs()
 	if err != nil {
 		return nil, fmt.Errorf("list jobs: %w", err)
 	}
-	return jobs, nil
+	views := make([]JobView, 0, len(jobs))
+	for _, j := range jobs {
+		views = append(views, JobView{Job: j, Verification: verificationOf(j)})
+	}
+	return views, nil
 }
 
 // AddJobParams is the parameter set for sharza.jobs.add.
