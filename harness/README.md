@@ -172,14 +172,6 @@ These stop and ask via ntfy rather than proceeding:
 RPC surface changes are allowed: no external clients depend on the RPC yet
 (maintainer decision 2026-12-26).
 
-When `/next-task` returns a decision brief (`Result: WAIT`, `Decision needed
-from you`) instead of an implementation brief, the harness stops before
-branching, notifies with the reason and what to do, and waits one hour before
-asking again (`gateUntil` in state, no model calls while waiting). If a cycle
-still fails, the notification includes the agent's own explanation of why no
-work landed plus a concrete next step (`diagnostics.mjs`), with a deep link to
-the session.
-
 The SQLite driver (`modernc.org/sqlite`) is currently the open gate. `P0` uses
 a dependency-free JSON store so the control plane could be proven without it;
 swap in the SQLite implementation behind the same `store.Store` interface once
@@ -193,7 +185,5 @@ the dependency is approved.
 - `pr.test.mjs` — guards the docs-only rule and the title fallback
 - `pending.mjs` — pending-PR backoff and parallel-work lock
 - `pending.test.mjs` — guards the backoff cap and lock invalidation
-- `diagnostics.mjs` — decision-brief detection and actionable failure messages
-- `diagnostics.test.mjs` — guards the explanation and next-step wording
 - `ntfy.mjs` — notifications, IPv4-pinned
 - `github.mjs` — opens the pull request, IPv4-pinned

@@ -50,16 +50,8 @@ import {
   writeParallelLock,
   clearParallelLock,
 } from "./pending.mjs";
-import {
-  detectDecisionBrief,
-  buildFailureMessage,
-  buildDecisionMessage,
-} from "./diagnostics.mjs";
 
 const exec = promisify(execFile);
-
-/** How long to wait after a selector decision brief before asking again. */
-const DECISION_WAIT_MS = 60 * 60_000;
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STATE_DIR = path.join(REPO, "harness", ".state");
@@ -431,13 +423,6 @@ async function main(argv) {
           `(recorded ${lock.at})`,
       );
     }
-    const gateAt = Date.parse(state.gateUntil ?? "");
-    if (Number.isFinite(gateAt) && gateAt > Date.now()) {
-      console.log(
-        `waiting for a maintainer decision until ${new Date(gateAt).toISOString()} ` +
-          `(${Math.round((gateAt - Date.now()) / 60000)}m left)`,
-      );
-    }
     return 0;
   }
 
@@ -511,7 +496,7 @@ async function main(argv) {
   if (prSetKey(pendingPRs) !== prKeyBefore) {
     waitDelayMs = INITIAL_WAIT_MS;
     clearParallelLock();
-    state = { ...loadState(), pendingPRs, waitDelayMs, nextPRCheckAt: null, gateUntil: null };
+    state = { ...loadState(), pendingPRs, waitDelayMs, nextPRCheckAt: null };
     saveState(state);
     console.log(
       `pending PR set changed (${prKeyBefore || "none"} -> ${prSetKey(pendingPRs) || "none"}); ` +
@@ -548,19 +533,6 @@ async function main(argv) {
       `pending PR(s) #${prSetKey(pendingPRs)}: debounced until ` +
         `${new Date(checkAtMs).toISOString()} (${Math.round(remaining / 60000)}m left); ` +
         "no model calls",
-    );
-    if (!dryRun) await sleep(remaining);
-    return 0;
-  }
-
-  // A selector decision brief (human gate / permission needed) pauses the
-  // harness without spawning a builder or re-notifying every 30 seconds.
-  const gateAtMs = Date.parse(state.gateUntil ?? "");
-  if (!forcedTask && Number.isFinite(gateAtMs) && gateAtMs > Date.now()) {
-    const remaining = gateAtMs - Date.now();
-    console.log(
-      `waiting for a maintainer decision until ${new Date(gateAtMs).toISOString()} ` +
-        `(${Math.round(remaining / 60000)}m left); no model calls`,
     );
     if (!dryRun) await sleep(remaining);
     return 0;
@@ -650,39 +622,6 @@ async function main(argv) {
       saveState({ ...loadState(), pendingPRs, waitDelayMs: nextDelay, nextPRCheckAt: until });
       return 0;
     }
-    // A decision brief is an answer for the maintainer, not a task for the
-    // builder. Stop here, explain what is needed, and wait before asking again.
-    const brief = detectDecisionBrief(task);
-    if (brief.kind === "decision") {
-      const gateUntil = new Date(Date.now() + DECISION_WAIT_MS).toISOString();
-      const sid = picked.sessionID ?? streamSessionID(picked.stdout);
-      console.log(`\nselector asked for a maintainer decision: ${brief.reason}\n`);
-      await notify(
-        buildDecisionMessage({
-          id: state.cycles + 1,
-          reason: brief.reason,
-          brief: task,
-          waitMinutes: Math.round(DECISION_WAIT_MS / 60000),
-        }),
-        { title: "Sharza harness needs a decision", priority: "high", tags: ["warning"], url: appDeepLink(sid) },
-      );
-      const fresh = loadState();
-      saveState({
-        ...fresh,
-        cycles: state.cycles + 1,
-        lastTask: task,
-        lastResult: `paused for maintainer decision: ${brief.reason}`,
-        pendingPRs,
-        waitDelayMs,
-        nextPRCheckAt: null,
-        gateUntil,
-        history: [
-          ...(fresh.history ?? []),
-          { at: new Date().toISOString(), branch: null, title: brief.reason, result: "awaiting maintainer decision; no agent started" },
-        ].slice(-50),
-      });
-      return 0;
-    }
   }
 
   const id = taskId();
@@ -693,8 +632,8 @@ async function main(argv) {
     if (pendingPRs.length > 0 && !parallelAllowed) {
       writeParallelLock({ prs: pendingPRs, task, branch });
     }
-    if (Number.isFinite(checkAtMs) || Number.isFinite(gateAtMs)) {
-      saveState({ ...loadState(), nextPRCheckAt: null, gateUntil: null });
+    if (Number.isFinite(checkAtMs)) {
+      saveState({ ...loadState(), nextPRCheckAt: null });
     }
   }
 
@@ -779,11 +718,7 @@ async function main(argv) {
   );
   const haveChanges = allChangedFiles.length > 0;
 
-  const agentText = lastAssistantText(run.stdout).trim();
-  const report = parseImplementationReport(agentText);
-  // Used by both the failure and success notifications, so declare it outside
-  // the failure branch.
-  const sid = run.sessionID ?? streamSessionID(run.stdout);
+  const report = parseImplementationReport(lastAssistantText(run.stdout));
   const title = humanReadableTitle({ report, task, codeFiles: allChangedFiles, id });
 
   // A crashed agent is not a successful cycle even if its leftover changes
@@ -835,6 +770,7 @@ async function main(argv) {
     // One notification path, whether the agent died, verification failed, or
     // the cycle changed no code. A session deep link is attached when the
     // event stream reported one, so a tap opens the exact run.
+    const sid = run.sessionID ?? streamSessionID(run.stdout);
     if (sid) console.log(`sessionID=${sid} from stream; attaching OpenCode deep link`);
     if (exhausted) {
       await pauseForQuota({
@@ -845,15 +781,12 @@ async function main(argv) {
         sessionID: sid ?? undefined,
       });
     } else {
-      await notify(
-        buildFailureMessage({ id, why, agentText, branch }),
-        {
-          title: "Sharza harness",
-          priority: "high",
-          tags: ["x"],
-          url: sid ? appDeepLink(sid) : undefined,
-        },
-      );
+      await notify(`Cycle ${id} did not land.\n${why}\nBranch: ${branch}`, {
+        title: "Sharza harness",
+        priority: "high",
+        tags: ["x"],
+        url: sid ? appDeepLink(sid) : undefined,
+      });
     }
 
     // Reload rather than reusing the state read at the top of main: a pause
@@ -867,8 +800,6 @@ async function main(argv) {
       lastResult: why,
       pendingPRs,
       waitDelayMs,
-      nextPRCheckAt: null,
-      gateUntil: null,
       history: [
         ...(fresh.history ?? []),
         { at: new Date().toISOString(), branch, title, result: why },
@@ -962,7 +893,6 @@ async function main(argv) {
     pendingPRs,
     waitDelayMs,
     nextPRCheckAt: null,
-    gateUntil: null,
     history: [
       ...(state_.history ?? []),
       {
