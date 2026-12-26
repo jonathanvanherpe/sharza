@@ -623,12 +623,34 @@ read it, so nothing downstream changed.
 
 Left open, each out of scope for this slice:
 
-- `cmd/sharza-ctl` still prints `verified: yes/no` and a "no content hash" note
-  (`cmd/sharza-ctl/main.go` ~L229-256). Switching it to the `verification`
-  field is a small follow-up; the brief kept the CLI out of scope.
+- ~~`cmd/sharza-ctl` still prints `verified: yes/no`~~ Resolved below, in the
+  CLI slice.
 - The scheduler does not yet check verification before trusting a Gnutella-only
   job's blocks. The brief forbids treating them as trustworthy, and the swarm
   already tracks verification per network, so the wiring is a separate slice.
 - No oracle check. `gtk-gnutella` is not installed on this host, and the
   supervisor state is not a wire-protocol behaviour, so there was nothing for an
   oracle to compare.
+
+### P1 explicit unverified job state: CLI half
+
+`sharza-ctl jobs` now decodes `sharza.jobs.list` as `[]supervisor.JobView` and
+prints the supervisor's `verification` value (`verified` or `unverified`) in
+the VERIFIED column, instead of `yes`/`no` derived from the stored flag. The
+add path's note now reads "this job is unverified, because it has no content
+hash to check against". `-json jobs` also gains the `verification` field,
+which it previously dropped because it decoded the stored `store.Job`. The RPC
+shape and the stored `verified` field are unchanged. Covered by
+`TestSharzaCtlLabelsUnverifiedJob`, which runs the real binary against a
+Gnutella-only job and a BitTorrent job. A mutation that prints the stored flag
+turns it red.
+
+Left open, each out of scope for this slice:
+
+- Web UI: unchanged here, already on `verification`.
+- Scheduler gating on Gnutella-only jobs: still not read, per the brief.
+- Default `gnutella_caches` and live `ukhl:` verification: maintainer decisions,
+  still open.
+- ROADMAP's "active item" line still names bootstrap as the active P1 item,
+  though bootstrap is largely landed. The maintainer should record which P1
+  bullets remain.

@@ -269,6 +269,81 @@ func TestSharzaCtlAnswersOverUDS(t *testing.T) {
 	}
 }
 
+// ctlJobVerification returns the VERIFIED column for id. SIZE is the last
+// column and VERIFIED the one before it, so reading from the right keeps this
+// correct even for job names that contain spaces.
+func ctlJobVerification(t *testing.T, out, id string) string {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] == id {
+			return fields[len(fields)-2]
+		}
+	}
+	t.Fatalf("job %s not found in sharza-ctl jobs output:\n%s", id, out)
+	return ""
+}
+
+// TestSharzaCtlLabelsUnverifiedJob checks the user-visible verification label.
+// A Gnutella-only job has no content hash, so the CLI must say "unverified"
+// rather than the old yes/no, and a BitTorrent job in the same listing must
+// still say "verified". Both the table and -json are asserted.
+func TestSharzaCtlLabelsUnverifiedJob(t *testing.T) {
+	bin := buildCtl(t)
+	inst := startInstance(t, fastRestart)
+	waitStatus(t, inst.sock, startupTimeout, allWorkersAlive)
+
+	gout, gerr, gcode := runCtl(t, bin, "-config", inst.cfgPath, "add", "gnutella://cid:0123456789abcdef")
+	if gcode != 0 {
+		t.Fatalf("sharza-ctl add gnutella exit %d, want 0\nstdout:\n%s\nstderr:\n%s", gcode, gout, gerr)
+	}
+	gnuID := addJobID(gout)
+	if gnuID == "" {
+		t.Fatalf("could not read the gnutella job id from add output:\n%s", gout)
+	}
+	if !strings.Contains(gout, "unverified") {
+		t.Errorf("add output does not label the gnutella job unverified:\n%s", gout)
+	}
+
+	const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=sharza-test"
+	bout, berr, bcode := runCtl(t, bin, "-config", inst.cfgPath, "add", magnet)
+	if bcode != 0 {
+		t.Fatalf("sharza-ctl add bt exit %d, want 0\nstdout:\n%s\nstderr:\n%s", bcode, bout, berr)
+	}
+	btID := addJobID(bout)
+
+	jout, jerr, jcode := runCtl(t, bin, "-config", inst.cfgPath, "jobs")
+	if jcode != 0 {
+		t.Fatalf("sharza-ctl jobs exit %d, want 0\nstdout:\n%s\nstderr:\n%s", jcode, jout, jerr)
+	}
+	if got := ctlJobVerification(t, jout, gnuID); got != VerificationUnverified {
+		t.Errorf("gnutella job VERIFIED column = %q, want %q\n%s", got, VerificationUnverified, jout)
+	}
+	if got := ctlJobVerification(t, jout, btID); got != VerificationVerified {
+		t.Errorf("bitTorrent job VERIFIED column = %q, want %q\n%s", got, VerificationVerified, jout)
+	}
+
+	// -json must carry the same decision, since scripts consume it.
+	xout, xerr, xcode := runCtl(t, bin, "-config", inst.cfgPath, "-json", "jobs")
+	if xcode != 0 {
+		t.Fatalf("sharza-ctl -json jobs exit %d, want 0\nstdout:\n%s\nstderr:\n%s", xcode, xout, xerr)
+	}
+	var views []JobView
+	if err := json.Unmarshal([]byte(xout), &views); err != nil {
+		t.Fatalf("decode -json jobs: %v\nstdout:\n%s", err, xout)
+	}
+	got := map[string]string{}
+	for _, v := range views {
+		got[v.ID] = v.Verification
+	}
+	if got[gnuID] != VerificationUnverified {
+		t.Errorf("-json gnutella verification = %q, want %q", got[gnuID], VerificationUnverified)
+	}
+	if got[btID] != VerificationVerified {
+		t.Errorf("-json bitTorrent verification = %q, want %q", got[btID], VerificationVerified)
+	}
+}
+
 // TestSharzaCtlReportsUnavailableDaemon covers the failure path a user is far
 // more likely to hit than the happy one: no daemon on the socket. The client
 // must exit non-zero and say what to do about it, not leave a bare dial error.

@@ -18,7 +18,6 @@ import (
 
 	"github.com/jonathanvanherpe/sharza/internal/config"
 	"github.com/jonathanvanherpe/sharza/internal/rpc"
-	"github.com/jonathanvanherpe/sharza/internal/store"
 	"github.com/jonathanvanherpe/sharza/internal/supervisor"
 	"github.com/jonathanvanherpe/sharza/internal/version"
 )
@@ -212,7 +211,10 @@ func cmdRoles(ctx context.Context, c *rpc.Client, asJSON bool) error {
 }
 
 func cmdJobs(ctx context.Context, c *rpc.Client, asJSON bool) error {
-	var jobs []store.Job
+	// The supervisor decides verification (see supervisor.verificationOf) and
+	// reports it per job, so the client prints that decision rather than the
+	// stored flag or a yes/no guess of its own.
+	var jobs []supervisor.JobView
 	if err := c.Call(ctx, rpc.MethodJobsList, nil, &jobs); err != nil {
 		return err
 	}
@@ -226,12 +228,8 @@ func cmdJobs(ctx context.Context, c *rpc.Client, asJSON bool) error {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tPROGRESS\tVERIFIED\tSIZE")
 	for _, j := range jobs {
-		verified := "no"
-		if j.Verified {
-			verified = "yes"
-		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%d/%d\t%s\t%d\n",
-			j.ID, j.Name, j.State, j.Complete, j.Size, verified, j.Size)
+			j.ID, j.Name, j.State, j.Complete, j.Size, j.Verification, j.Size)
 	}
 	return tw.Flush()
 }
@@ -253,7 +251,7 @@ func cmdAdd(ctx context.Context, c *rpc.Client, uris []string, asJSON bool) erro
 	}
 	fmt.Printf("added %s (%s)\n", rep.Job.ID, rep.Job.Name)
 	if !rep.Job.Verified {
-		fmt.Println("note: no content hash, so this job cannot be verified")
+		fmt.Println("note: this job is unverified, because it has no content hash to check against")
 	}
 	return nil
 }
