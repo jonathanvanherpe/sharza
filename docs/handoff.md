@@ -677,3 +677,83 @@ Left open, each out of scope for this slice:
 - ROADMAP's "active item" line still names bootstrap as the active P1 item,
   though bootstrap is largely landed. The maintainer should record which P1
   bullets remain.
+
+### Gnutella browse: gtk-gnutella oracle passes after two fixes (2026-12-26)
+
+`TestGTK_GnutellaBrowseOracle` ran against gtk-gnutella 1.3.2-31 (the binary
+that passed the search and download oracle, at `~/Projects/sharza-references/
+gtk-gnutella/src/gtk-gnutella`). Both subtests, `BrowseHost` and `Browse`,
+report `--- PASS`, not SKIP. Each seeds two files and checks their names and
+sizes in the returned list. Each runs `--topless` in an isolated
+`GTK_GNUTELLA_DIR`, with `browse_host_enabled = TRUE` (the default is FALSE,
+so the instance would refuse every browse), `max_ultrapeers = 0`, and
+`force_local_ip` on loopback.
+
+What gtk-gnutella does, read from its source and then confirmed by probe:
+
+- `/gnutella/browse/v1` is answered with **400**. gtk routes `/gnutella/...` to
+  its push-proxy parser. **The legacy `/` fallback was exercised**: the probe
+  logs the v1 status, and `BrowseHost`'s body came from `/`.
+- Browse is served only at the exact request URI `/` (`uploads.c`).
+- Browses from one IP are throttled to one per hour (`BROWSING_THRESH`). A
+  second `/` browse gets **429 "Cannot Browse Too Often"**, which the oracle
+  logs. So each browse runs in a fresh instance.
+
+Two mismatches surfaced and were fixed:
+
+1. **The QUERYHIT codec did not skip extension blocks.** Each hit is index,
+   size, a NUL-terminated name, then a NUL-terminated extension block. gtk
+   writes a `urn:sha1:...` URN with binary data there for every hit. The decoder
+   read the next hit's header as a name, so a multi-hit packet garbled its
+   second file. Single-hit packets parsed by accident, which is why the search
+   oracle passed. `DecodeQueryHit` now consumes the block and refuses one with no
+   terminator. `EncodeQueryHit` writes an empty block as well, so the records
+   Sharza sends in answer to queries (`peer.go`) have the same shape. The codec is
+   shared, so Search benefits too. Scripted tests:
+   `TestDecodeQueryHitSkipsExtensionBlocks`,
+   `TestDecodeQueryHitMissingExtensionTerminator`,
+   `TestEncodeQueryHitWritesExtensionBlock`. All three were red before the fix.
+2. **`BrowseHost` returned a deflate body undecoded.** It sends
+   `Accept-Encoding: deflate`, which the existing test pins. gtk then answers
+   `Content-Encoding: deflate` with a zlib body. `BrowseHost` returned those
+   wire bytes and dropped the header, so its caller had no way to decode them.
+   `browseOnce` now inflates a deflate body with the existing `inflateReader`
+   (zlib or raw), and the package doc says so. This changes the old "verbatim"
+   promise for compressed bodies only. Scripted test
+   `TestBrowseHostInflatesDeflateBody` (zlib and raw) was red before the fix.
+
+Mutation checks:
+
+- Size assertion in the oracle set to `+1`: both subtests go red. Reverted.
+- Path order swapped to `/` first: **the oracle stays green**, because gtk
+  refuses v1 either way and the `/` answer is the same. `TestBrowseHostFallbackToRoot`
+  goes red instead. So path order is guarded by the scripted tests, not the
+  oracle. Reverted.
+
+Left open, each for the maintainer or a follow-up:
+
+- **Encoder change not checked against gtk as a responder.** The oracle only
+  exercises gtk as the answering side for our outbound browse and search. The
+  new encoder output (empty extension block after each name) is the spec form,
+  but no oracle run has had gtk decode a hit that Sharza answered. A live
+  query-answer oracle would close this.
+- **Strict extension terminator.** A peer that omits the extension block
+  entirely is now refused where it was parsed before. The spec makes the block
+  mandatory, and gtk always sends one, but a non-conforming peer would now lose
+  its hits.
+- **`BrowseHost` mode 0 (`text/xml`) gets 406** from gtk, which treats only
+  `*/*`, `text/html` and `text/*` as HTML. No production caller uses mode 0. The
+  decision is whether to drop it or send `text/html`. Not changed here, because
+  the oracle does not exercise it.
+- **Mode 2 (`application/x-gnutella2`) is untested** against gtk. gtk's G2
+  browse uses a different body (`bh_download.c` G2 path), so `Browse` would not
+  parse it, and nothing here claims otherwise.
+- **Config key.** The brief names `shared_dirs_paths`. That is the internal
+  name. The `config_gnet` key is `shared_dirs`, as the search oracle already
+  records.
+- **Library scan wait.** It is a fixed 5 s sleep, as in the search oracle. A
+  browse consumes the one-per-hour throttle, so readiness cannot be probed with
+  a browse. A slow scan would make the test fail, not skip.
+- **Out of scope, unchanged:** push (bullet 3), query forwarding and horizon
+  routing (bullet 4), Gnutella2 (bullet 5), default `gnutella_caches`, and live
+  `ukhl:` verification.
