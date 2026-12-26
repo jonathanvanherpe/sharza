@@ -500,7 +500,39 @@ func TestGnutellaKHLHostsValidation(t *testing.T) {
 			t.Errorf("gnutella_khl_hosts [%q] rejected: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{":6346", "1.2.3.4", "127.0.0.1:70000"} {
+	// The ukhl: URI form is judged by the engine's ParseKHLEndpoint, so the
+	// accepted set here mirrors what khlLoop will actually dial.
+	for _, ok := range []string{
+		"ukhl:cache.example.org:6346",
+		"ukhl:cache.example.org",     // port defaults to 6346
+		"UKHL:1.2.3.4:7000",          // scheme is case-insensitive
+		"Ukhl:cache.example.org",     // mixed case, no port
+		"  ukhl:cache.example.org  ", // surrounding whitespace is trimmed
+		"ukhl:[::1]:6346",            // IPv6 bracketed, with port
+		"ukhl:[2001:db8::1]:7000",    // IPv6 bracketed, non-loopback
+	} {
+		c := &Config{StateDir: t.TempDir(), GnutellaKHLHosts: []string{ok}}
+		c.applyDefaults()
+		if err := c.Validate(); err != nil {
+			t.Errorf("gnutella_khl_hosts [%q] rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		":6346",
+		"1.2.3.4",         // bare host without port
+		"127.0.0.1:70000", // bare, port out of range
+		"ukhl:",           // empty host
+		"ukhl:  ",         // whitespace-only host
+		"ukhl:host:0",     // port out of range
+		"ukhl:host:65536", // port out of range
+		"ukhl:host:abc",   // non-numeric port
+		"ukhl:bad host:6346",
+		"ukhl:[::1]",                    // bracketed IPv6 needs a port
+		"ukhl:::1",                      // unbracketed IPv6 is ambiguous
+		"http://cache.example.org:6346", // wrong scheme, bare form
+		"khl://cache.example.org:6346",  // wrong scheme, bare form
+		"uhc:cache.example.org",         // wrong scheme, not ukhl
+	} {
 		c := &Config{StateDir: t.TempDir(), GnutellaKHLHosts: []string{bad}}
 		c.applyDefaults()
 		err := c.Validate()
@@ -511,6 +543,27 @@ func TestGnutellaKHLHostsValidation(t *testing.T) {
 		if !strings.Contains(err.Error(), "gnutella_khl_hosts") {
 			t.Errorf("gnutella_khl_hosts [%q] error does not name the field: %v", bad, err)
 		}
+	}
+}
+
+// A ukhl: entry in a config file must reach Validate, not be rejected by the
+// JSON layer or by the host:port rule.
+func TestLoadReadsUKHLEndpoint(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "sharza.json")
+	body := `{
+  "state_dir": "/tmp/sharza-test-state",
+  "gnutella_khl_hosts": ["ukhl:cache.example.org", "UKHL:[::1]:6346"]
+}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(c.GnutellaKHLHosts) != 2 || c.GnutellaKHLHosts[0] != "ukhl:cache.example.org" {
+		t.Errorf("gnutella_khl_hosts = %v, want both ukhl: entries", c.GnutellaKHLHosts)
 	}
 }
 

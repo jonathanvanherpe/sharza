@@ -569,12 +569,18 @@ every `Options.KHLHosts` entry through it, so the engine accepts the URI form.
 The KHL wire parser (`ParseKHLAnswer`), the loopback filter on returned hosts,
 and the engine dial path were already in place from earlier cycles.
 
+**Follow-up 2026-12-26: config now accepts the `ukhl:` form.** `gnutella_khl_hosts`
+entries in the `ukhl:host[:port]` form are validated by the engine's
+`ParseKHLEndpoint` (imported from `internal/config`, which creates no cycle), so
+config and the `khlLoop` dial path share one parser. Bare `host:port` entries keep
+the peer-list rule, so a portless bare host is still rejected. A `://` URL-shaped
+entry such as `http://host:6346` is now rejected by name, because it previously
+passed the host:port check and would have been dialled as a mangled host. Side
+effect to know: `sharza-ctl` now links the gnutella engine package through config
+(stdlib only, still cgo-free).
+
 Left open, each a maintainer or follow-up decision:
 
-- `internal/config` still validates `gnutella_khl_hosts` as host:port only, so
-  a `ukhl:` entry in a config file is rejected at startup. Accepting the URI in
-  config is a validation change, not a schema change, and was outside this
-  brief's file list.
 - The brief described KHL as "line formats". KHL is a binary G2 packet exchange
   (KHLR request, KHLA answer), not text lines. The tests cover the packet forms
   Shareaza's `DiscoveryServices.cpp` and `G2Packet.h` describe, not a live
