@@ -55,7 +55,9 @@ type Options struct {
 	// host a cache returns is fed into the same dial machinery as
 	// Peers, so a fresh daemon can find peers without an operator
 	// maintaining a gnutella_peers list by hand. A cache that fails
-	// is logged and skipped; it never stops the engine.
+	// is logged and skipped; it never stops the engine. The U| URLs a
+	// cache returns are polled one hop deep (pollCacheURLs); nothing
+	// else is followed.
 	Caches []string
 
 	// cacheAllowLoopback relaxes the webcache host filter so that a
@@ -351,6 +353,16 @@ func (e *Engine) cacheLoop(ctx context.Context, cacheURL string) {
 		logf("cache %s: %s=%s", cacheURL, in.Key, in.Value)
 	}
 	for _, h := range res.Hosts {
+		e.startDial(ctx, h.Addr)
+	}
+	// The U| caches this one lists are polled one hop deep. Their hosts
+	// go through the same startDial, and only after this cache's own
+	// hosts are already dialing, so a slow polled cache delays only
+	// its own hosts. The origin is marked visited so a self-listing
+	// cache is not fetched again.
+	polled := pollCacheURLs(ctx, map[string]bool{cacheURL: true}, res.URLs, 1,
+		e.opts.cacheAllowLoopback, logf)
+	for _, h := range polled.Hosts {
 		e.startDial(ctx, h.Addr)
 	}
 }
