@@ -80,12 +80,23 @@ check time and lock contents.
 
 ## Model routing
 
-`router.mjs` discovers models at runtime via `opencode models`. Ids that are
-not listed are skipped, so a stale entry in the candidate list is harmless but
-silent. Once a week the harness compares the list with what OpenCode reports
-and sends one low-priority notification if ids have gone or new free/Go models
-have appeared. It never adds a model itself: a new model has not been checked
-for tool use.
+`router.mjs` discovers models at runtime via `opencode models`. Once a week the
+harness brings its candidate list up to date (`harness/.state/model-list.json`,
+seeded from the curated `TIERS`):
+
+- ids OpenCode no longer lists are removed;
+- new OpenCode Go and free OpenCode models are added to the end of each tool
+  tier, ahead of Google. Proven models stay first, so a new model is only used
+  once everything ahead of it is cooling or unavailable. Google and local models
+  are never added automatically.
+
+Changes are logged and recorded in state (`lastModelListChanges`). Nothing needs
+a human to act on them. A discovery that returns too few models leaves the list
+untouched, so a failed lookup cannot empty it.
+
+A new model has not been checked for tool use. If a cycle crashes on a model
+without a limit message, that model is cooled for 30 minutes, so it is not
+retried every cycle.
 
 Free comes first. OpenCode Go subscription models count as free, as do the
 free OpenCode models. Google is the last fallback.

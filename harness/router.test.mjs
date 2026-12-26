@@ -12,7 +12,9 @@
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 import {
   route,
@@ -257,11 +259,55 @@ test("reset hints are read from common provider wordings", async () => {
   assert.equal(resetHintMs("try again in 9999 days"), 7 * 86_400_000);
 });
 
-test("the weekly list check reports stale and newly listed free models, and never adds", async () => {
-  const { checkCandidateList, toolCandidates } = await import("./router.mjs");
-  const live = toolCandidates().filter((id) => id !== "opencode/big-pickle").map((full) => ({ full }));
-  live.push({ full: "opencode-go/brand-new-model" }, { full: "google/gemini-9-new" });
-  const { stale, added } = checkCandidateList(live);
-  assert.deepEqual(stale, ["opencode/big-pickle"]);
-  assert.deepEqual(added, ["opencode-go/brand-new-model"]);
+test("the weekly refresh drops ids OpenCode no longer lists", async () => {
+  const { refreshModelList, toolCandidates } = await import("./router.mjs");
+  const dir = mkdtempSync(path.join(tmpdir(), "sharza-models-"));
+  const file = path.join(dir, "model-list.json");
+  try {
+    const live = toolCandidates().filter((id) => id !== "opencode/big-pickle").map((full) => ({ full }));
+    for (let i = live.length; i < 12; i++) live.push({ full: `opencode/unrelated-${i}` });
+    const result = refreshModelList(live, { file });
+    assert.equal(result.skipped, false);
+    assert.deepEqual(result.removed, ["opencode/big-pickle"]);
+    assert.ok(!toolCandidates(JSON.parse(readFileSync(file, "utf8"))).includes("opencode/big-pickle"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the weekly refresh adds new free and Go models ahead of Google, and only once", async () => {
+  const { refreshModelList, loadLearnedList, toolCandidates } = await import("./router.mjs");
+  const dir = mkdtempSync(path.join(tmpdir(), "sharza-models-"));
+  const file = path.join(dir, "model-list.json");
+  try {
+    const live = toolCandidates().map((full) => ({ full }));
+    for (let i = live.length; i < 12; i++) live.push({ full: `opencode/unrelated-${i}` });
+    live.push({ full: "opencode-go/brand-new-model" }, { full: "google/gemini-9-new" });
+    const first = refreshModelList(live, { file });
+    assert.deepEqual(first.added, ["opencode-go/brand-new-model"]);
+    const learned = loadLearnedList(file);
+    for (const tier of ["strong", "fast"]) {
+      const list = learned[tier];
+      const googleAt = list.findIndex((id) => id.startsWith("google/"));
+      assert.ok(list.indexOf("opencode-go/brand-new-model") < googleAt, `${tier}: new model must come before Google`);
+      assert.ok(!list.includes("google/gemini-9-new"), "Google is never auto-added");
+    }
+    const second = refreshModelList(live, { file });
+    assert.deepEqual(second.added, [], "a second refresh adds nothing new");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed or tiny discovery never wipes the list", async () => {
+  const { refreshModelList } = await import("./router.mjs");
+  const dir = mkdtempSync(path.join(tmpdir(), "sharza-models-"));
+  const file = path.join(dir, "model-list.json");
+  try {
+    const result = refreshModelList([], { file });
+    assert.equal(result.skipped, true);
+    assert.equal(existsSync(file), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
