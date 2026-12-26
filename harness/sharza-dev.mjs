@@ -31,11 +31,12 @@ import {
   reportCooldown,
   cooledDown,
   cooldownEndsAt,
+  recordCooldown,
   toolCandidates,
   classifyDifficulty,
   resourceExhaustion,
   discoverModels,
-  checkCandidateList,
+  refreshModelList,
 } from "./router.mjs";
 import { createPullRequest, parseRemote, compareUrl, resolveGitHubToken, pullRequestState, assignPullRequest } from "./github.mjs";
 import {
@@ -67,11 +68,10 @@ const DECISION_WAIT_MS = 60 * 60_000;
 const MODEL_LIST_CHECK_MS = 7 * 24 * 60 * 60_000;
 
 /**
- * Once a week, compare the curated model list with what OpenCode reports.
- *
- * Only reports: a new model has not been checked for tool use, so adding it
- * stays a maintainer decision. The notification is low priority and sent at
- * most once a week, and only when the list has drifted.
+ * Once a week, bring the candidate list up to date with what OpenCode reports:
+ * drop ids that are gone, add new free and Go models behind the proven ones.
+ * Changes are logged and kept in state (`lastModelListChanges`); nothing needs
+ * a human to act on them.
  */
 async function weeklyModelListCheck(state, dryRun) {
   const last = Date.parse(state.modelListCheckedAt ?? "");
@@ -79,29 +79,20 @@ async function weeklyModelListCheck(state, dryRun) {
 
   const discovered = await discoverModels();
   if (discovered.length === 0) return;
-  const { stale, added: allAdded } = checkCandidateList(discovered);
-  // Report each new model once. Otherwise the same unlisted models would be
-  // announced every week for as long as they stay out of the list.
-  const seen = new Set(state.modelListSeen ?? []);
-  const added = allAdded.filter((id) => !seen.has(id));
   if (dryRun) {
-    console.log(`model list check: stale=${stale.length} new=${added.length}`);
+    console.log("model list check is due; a dry run does not update it");
     return;
   }
-  if (stale.length > 0 || added.length > 0) {
-    await notify(
-      "Sharza model list drifted from OpenCode.\n" +
-        (stale.length ? `No longer listed (skipped until removed from router.mjs):\n${stale.join("\n")}\n` : "") +
-        (added.length ? `New free/Go models not in the list:\n${added.join("\n")}\n` : "") +
-        "Review and update TIERS in harness/router.mjs.",
-      { title: "Sharza harness", priority: "low", tags: ["clipboard"] },
+  const { skipped, added, removed } = refreshModelList(discovered);
+  if (skipped) return;
+  const changes = { added, removed, at: new Date().toISOString() };
+  if (added.length > 0 || removed.length > 0) {
+    console.log(
+      `model list updated: added ${added.join(", ") || "none"}; ` +
+        `removed ${removed.join(", ") || "none"}`,
     );
   }
-  saveState({
-    ...loadState(),
-    modelListCheckedAt: new Date().toISOString(),
-    modelListSeen: [...new Set([...seen, ...allAdded])],
-  });
+  saveState({ ...loadState(), modelListCheckedAt: changes.at, lastModelListChanges: changes });
 }
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -817,8 +808,14 @@ async function main(argv) {
       stdout: run.stdout.slice(-8_000),
     });
     if (cooled) {
-      console.log(`${chosen.model} looks rate-limited; recorded a 30m cooldown`);
+      console.log(`${chosen.model} looks rate-limited; recorded a cooldown`);
       reasons.push(`cooldown recorded for ${chosen.model}`);
+    } else {
+      // A crash without a limit message: cool the model briefly anyway, so a
+      // model that cannot run (for example one not yet checked for tool use)
+      // is not retried every cycle.
+      recordCooldown(chosen.model, 30 * 60_000, "agent crashed");
+      reasons.push(`cooldown recorded for ${chosen.model} (agent crashed)`);
     }
 
     // Did the run exhaust the plan's allowance? If so pause the whole

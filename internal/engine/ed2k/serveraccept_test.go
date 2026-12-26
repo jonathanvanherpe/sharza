@@ -5,6 +5,7 @@ package ed2k
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -200,6 +201,14 @@ func TestServerAcceptConnIO(t *testing.T) {
 		defer cancel()
 		_, _, _, err = e.ServeAcceptConnIO(ctx, conn, wantHash, "io.bin", wantData)
 		_ = err
+		// Close gracefully. Closing with unread client bytes still buffered
+		// makes the kernel send a reset, which can discard the payload the
+		// client has not read yet, so the test flaked under load.
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.Copy(io.Discard, conn)
 	}()
 
 	e := New()

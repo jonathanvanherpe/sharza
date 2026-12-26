@@ -13,7 +13,9 @@
 //     be handed tool-using work just because it is free.
 
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -35,7 +37,7 @@ export const TIERS = [
     candidates: [
       // Free first: OpenCode Go subscription models count as free, then the
       // free OpenCode models, then Google as the last fallback. Refreshed from
-      // `opencode models`; see checkCandidateList() for the weekly drift check.
+      // `opencode models`; refreshModelList() keeps them current each week.
       "opencode-go/claude-haiku-5-5",
       "opencode-go/deepseek-v4.1-flash",
       "opencode-go/mimo-v2.6-flash",
@@ -187,6 +189,7 @@ export async function route(req = {}) {
   const difficulty = req.difficulty === "easy" ? "easy" : "normal";
   const available = new Set((await discoverModels()).map((m) => m.full));
   const exclude = new Set(req.exclude ?? []);
+  const learned = loadLearnedList();
 
   // An explicit pin (SHARZA_MODEL) wins over tier routing, so the harness can
   // be told to use one specific model without editing the candidate lists.
@@ -217,7 +220,7 @@ export async function route(req = {}) {
     const tier = TIERS.find((t) => t.name === name);
     if (!tier) continue;
     if (needsTools && !tier.tools) continue;
-    for (const candidate of tier.candidates) {
+    for (const candidate of candidatesFor(tier, learned)) {
       if (isExcluded(candidate, exclude)) continue;
       if (available.size > 0 && !available.has(candidate)) continue;
       return {
@@ -356,19 +359,6 @@ export async function reportCooldown(model, err = {}) {
 
   if (!quotaish) return false;
 
-  // The harness stores this in a plain file rather than a database, because
-  // it is a single small list and a dependency here would be worth more than
-  // the thing it stores.
-  const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
-  const dir = new URL("./.state/", import.meta.url);
-  const path = new URL("./.state/cooldowns.json", import.meta.url);
-  mkdirSync(dir, { recursive: true });
-  let state = {};
-  try {
-    state = JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    state = {};
-  }
   // A limit cools the model for the reset time OpenCode reports, or six hours
   // when it reports none. A timeout is not a limit, so it gets a short cooldown.
   const timedOut = !exhausted && (signals.includes("timed out") || signals.includes("timeout"));
@@ -376,13 +366,30 @@ export async function reportCooldown(model, err = {}) {
   // Go's allowance is shared by every opencode-go model, so a Go limit cools
   // the whole provider. Anything else cools just the model that failed.
   const key = exhausted && goScope(signals) ? "opencode-go/*" : model;
-  state[key] = {
-    until: Date.now() + cooldownMs,
-    at: new Date().toISOString(),
-    reason: exhausted ?? (timedOut ? "timeout" : "rate limit"),
-  };
-  writeFileSync(path, JSON.stringify(state, null, 2));
+  recordCooldown(key, cooldownMs, exhausted ?? (timedOut ? "timeout" : "rate limit"));
   return true;
+}
+
+/**
+ * Write one cooldown entry. Used for provider limits, and for an agent that
+ * crashed without a limit message, so a model that cannot run is not retried
+ * every cycle.
+ *
+ * @param {string} key model id or `provider/*`
+ * @param {number} ms how long to cool it
+ * @param {string} reason
+ */
+export function recordCooldown(key, ms, reason) {
+  const path = new URL("./.state/cooldowns.json", import.meta.url);
+  mkdirSync(new URL("./.state/", import.meta.url), { recursive: true });
+  let state = {};
+  try {
+    state = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    state = {};
+  }
+  state[key] = { until: Date.now() + ms, at: new Date().toISOString(), reason };
+  writeFileSync(path, JSON.stringify(state, null, 2));
 }
 
 /** Whether a failure is about the shared OpenCode Go allowance. */
@@ -466,28 +473,85 @@ export function cooldownEndsAt(candidates = []) {
 }
 
 /** Every tool-capable candidate, in preference order. */
-export function toolCandidates() {
-  return TIERS.filter((t) => t.tools).flatMap((t) => t.candidates);
+export function toolCandidates(learned = loadLearnedList()) {
+  return TIERS.filter((t) => t.tools).flatMap((t) => candidatesFor(t, learned));
 }
 
+const MODEL_LIST_FILE = new URL("./.state/model-list.json", import.meta.url);
+
+/** Fewer live models than this means discovery failed, so the list is left alone. */
+const MIN_LIVE_MODELS = 10;
+
 /**
- * Compare the curated candidate list with what OpenCode reports today.
+ * The learned candidate list written by refreshModelList(), or null before the
+ * first refresh. The curated TIERS are the starting point; this is what the
+ * weekly check has since kept current.
+ */
+export function loadLearnedList(file = MODEL_LIST_FILE) {
+  try {
+    const learned = JSON.parse(readFileSync(file, "utf8"));
+    return learned && typeof learned === "object" ? learned : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Candidate ids for a tier: the learned list when there is one, else the curated list. */
+export function candidatesFor(tier, learned = loadLearnedList()) {
+  const list = learned?.[tier.name];
+  return Array.isArray(list) ? list : tier.candidates;
+}
+
+const isFreeOrGo = (id) =>
+  id.startsWith("opencode-go/") || (id.startsWith("opencode/") && /free|big-pickle/.test(id));
+
+/**
+ * Bring the tool-tier lists in line with what OpenCode reports.
  *
- * Reports two kinds of drift: curated ids that no longer exist (they are being
- * skipped silently), and newly listed OpenCode Go or free OpenCode models that
- * are not in the list yet. It never adds anything itself: a new model has not
- * been checked for tool use, and the list is a maintainer's preference.
+ * Ids that OpenCode no longer lists are removed. New OpenCode Go and free
+ * OpenCode models are added to the end of each tool tier, ahead of Google, so
+ * models already proven in a cycle are still tried first. A new model is only
+ * used once everything ahead of it is cooling or unavailable. Nothing is added
+ * for Google or local models.
+ *
+ * Skipped when discovery returns too few models, so a failed lookup cannot
+ * wipe the list.
  *
  * @param {Array<{full: string}>} discovered output of discoverModels()
- * @returns {{stale: string[], added: string[]}}
+ * @param {{file?: URL|string}} [opts]
+ * @returns {{skipped: boolean, added: string[], removed: string[]}}
  */
-export function checkCandidateList(discovered = []) {
+export function refreshModelList(discovered = [], { file = MODEL_LIST_FILE } = {}) {
   const live = new Set(discovered.map((m) => m.full));
-  const curated = new Set(toolCandidates());
-  const stale = [...curated].filter((c) => !live.has(c)).sort();
-  const added = [...live]
-    .filter((id) => !curated.has(id))
-    .filter((id) => id.startsWith("opencode-go/") || (id.startsWith("opencode/") && /free|big-pickle/.test(id)))
-    .sort();
-  return { stale, added };
+  if (live.size < MIN_LIVE_MODELS) return { skipped: true, added: [], removed: [] };
+
+  const learned = loadLearnedList(file) ?? {};
+  const toolTiers = TIERS.filter((t) => t.tools);
+  const removed = new Set();
+  const known = new Set();
+  const next = {};
+  for (const tier of toolTiers) {
+    const current = candidatesFor(tier, learned);
+    current.forEach((id) => known.add(id));
+    next[tier.name] = current.filter((id) => {
+      if (live.has(id)) return true;
+      removed.add(id);
+      return false;
+    });
+  }
+
+  const added = [...live].filter((id) => !known.has(id) && isFreeOrGo(id)).sort();
+  for (const tier of toolTiers) {
+    const list = next[tier.name];
+    const google = list.findIndex((id) => id.startsWith("google/"));
+    list.splice(google < 0 ? list.length : google, 0, ...added);
+  }
+
+  const filePath = file instanceof URL ? fileURLToPath(file) : file;
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  writeFileSync(
+    file,
+    `${JSON.stringify({ checkedAt: new Date().toISOString(), ...next, lastChanges: { added, removed: [...removed] } }, null, 2)}\n`,
+  );
+  return { skipped: false, added, removed: [...removed].sort() };
 }
