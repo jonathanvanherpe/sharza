@@ -633,3 +633,141 @@ func TestG2UDPDropsBadFragmentHeaders(t *testing.T) {
 		t.Fatal("sentinel not delivered")
 	}
 }
+
+// withACKMe returns a copy of frame with the ACKME flag (0x02) set, which is
+// what a reliable sender puts in the flags byte.
+func withACKMe(frame []byte) []byte {
+	out := append([]byte(nil), frame...)
+	out[3] |= g2UDPFlagAckMe
+	return out
+}
+
+// readG2UDPAck reads one datagram from conn and fails unless it is an
+// acknowledgment (GND, count 0). It returns the header fields it checks.
+func readG2UDPAck(t *testing.T, conn *net.UDPConn, wait time.Duration) (seq uint16, part uint8) {
+	t.Helper()
+	buf := make([]byte, 1500)
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("expected an ACK: %v", err)
+	}
+	if n != g2UDPHeaderLen {
+		t.Fatalf("ACK is %d bytes, want %d (header only)", n, g2UDPHeaderLen)
+	}
+	if string(buf[:3]) != g2UDPTag {
+		t.Fatalf("ACK tag %q, want GND", buf[:3])
+	}
+	if buf[3] != 0 {
+		t.Fatalf("ACK flags %#x, want 0", buf[3])
+	}
+	if buf[7] != 0 {
+		t.Fatalf("ACK count %d, want 0 (acknowledgment marker)", buf[7])
+	}
+	return binary.BigEndian.Uint16(buf[4:6]), buf[6]
+}
+
+// expectNoG2UDPAck asserts that nothing arrives on conn within wait.
+func expectNoG2UDPAck(t *testing.T, conn *net.UDPConn, wait time.Duration) {
+	t.Helper()
+	buf := make([]byte, 1500)
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	if n, err := conn.Read(buf); err == nil {
+		t.Fatalf("unexpected %d-byte datagram % x; want no ACK", n, buf[:n])
+	}
+}
+
+// TestG2UDPAcksReliableFrame sends one ACKME frame and checks the single ACK
+// that comes back: same sequence number, same part, count 0. The packet must
+// still be delivered.
+func TestG2UDPAcksReliableFrame(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	frame := withACKMe(encodeG2UDPFrame(0x1234, mustEncodeG2(t, &G2Packet{Type: "PI"})))
+	if _, err := conn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	seq, part := readG2UDPAck(t, conn, 2*time.Second)
+	if seq != 0x1234 {
+		t.Fatalf("ACK sequence %#x, want 0x1234", seq)
+	}
+	if part != 1 {
+		t.Fatalf("ACK part %d, want 1", part)
+	}
+	expectNoG2UDPAck(t, conn, 150*time.Millisecond)
+	select {
+	case pkt := <-got:
+		if pkt.Type != "PI" {
+			t.Fatalf("delivered %q, want PI", pkt.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reliable frame was not delivered")
+	}
+}
+
+// TestG2UDPAcksEachReliableFragment sends the three fragments of one message,
+// all ACKME, out of order. Each fragment gets exactly one ACK that echoes its
+// own wire part under the shared sequence number, and the message is still
+// reassembled.
+func TestG2UDPAcksEachReliableFragment(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	pkt := bigG2Packet()
+	frames := g2FragmentFrames(t, pkt, 77, 3)
+	for _, idx := range []int{2, 0, 1} {
+		if _, err := conn.Write(withACKMe(frames[idx])); err != nil {
+			t.Fatal(err)
+		}
+		seq, part := readG2UDPAck(t, conn, 2*time.Second)
+		if seq != 77 {
+			t.Fatalf("ACK sequence %d, want 77", seq)
+		}
+		if want := uint8(idx + 1); part != want {
+			t.Fatalf("ACK part %d, want %d", part, want)
+		}
+	}
+	expectNoG2UDPAck(t, conn, 150*time.Millisecond)
+	select {
+	case p := <-got:
+		if p.Type != "PO" || !bytesEqual(p.Payload, pkt.Payload) {
+			t.Fatalf("reassembled type %q, payload len %d; want PO with %d bytes", p.Type, len(p.Payload), len(pkt.Payload))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reassembled message was not delivered")
+	}
+}
+
+// TestG2UDPNoACKForUnreliableFrame sends an unreliable frame (flags 0) and a
+// framed sentinel after it. Both are delivered, and no ACK comes back for
+// either.
+func TestG2UDPNoACKForUnreliableFrame(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	body := mustEncodeG2(t, &G2Packet{Type: "PI"})
+	if _, err := conn.Write(encodeG2UDPFrame(5, body)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(encodeG2UDPFrame(6, body)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case pkt := <-got:
+			if pkt.Type != "PI" {
+				t.Fatalf("delivered %q, want PI", pkt.Type)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("unreliable frame was not delivered")
+		}
+	}
+	expectNoG2UDPAck(t, conn, 150*time.Millisecond)
+}
+
+func mustEncodeG2(t *testing.T, p *G2Packet) []byte {
+	t.Helper()
+	b, err := EncodeG2Packet(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
