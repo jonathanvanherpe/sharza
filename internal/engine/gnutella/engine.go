@@ -8,12 +8,17 @@ package gnutella
 // the supervisor collects worker output.
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -487,10 +492,10 @@ func (e *Engine) FetchViaPush(ctx context.Context, qh QueryHit, hit FileHit, dir
 	// address cannot stall the push path.
 	dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if res, err := d.Fetch(dctx, dir); err == nil {
+	res, err := d.Fetch(dctx, dir)
+	if err == nil {
 		return res, nil
 	}
-
 	e.mu.Lock()
 	var pc *peerConn
 	for p := range e.peers {
@@ -499,6 +504,9 @@ func (e *Engine) FetchViaPush(ctx context.Context, qh QueryHit, hit FileHit, dir
 	}
 	logf := e.opts.Logf
 	e.mu.Unlock()
+	if logf != nil {
+		logf("direct fetch failed, trying push: %v", err)
+	}
 
 	if pc == nil {
 		return DownloadResult{}, errors.New("gnutella: push: no peer connection")
@@ -528,8 +536,11 @@ func (e *Engine) FetchViaPush(ctx context.Context, qh QueryHit, hit FileHit, dir
 		port = uint16(ta.Port)
 	}
 
+	// The PUSH names the servent that owns the file, by the GUID the
+	// QUERYHIT carried. A servent accepts a PUSH only when its leading 16
+	// bytes are its own GUID, so a zero GUID would be dropped by the peer.
 	push := Push{
-		ServentID: [16]byte{},
+		ServentID: qh.ServentID,
 		FileIndex: hit.FileIndex,
 		IP:        ip4,
 		Port:      port,
@@ -558,6 +569,13 @@ func (e *Engine) FetchViaPush(ctx context.Context, qh QueryHit, hit FileHit, dir
 	}
 	defer conn.Close()
 
+	// The pushed servent identifies itself first, with a GIV line, and
+	// only then waits for our GET. Read and check that line before the
+	// HTTP request goes out on the same connection.
+	if err := readGIV(conn, hit, qh.ServentID); err != nil {
+		return DownloadResult{}, fmt.Errorf("gnutella: push callback: %w", err)
+	}
+
 	transport := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -566,11 +584,79 @@ func (e *Engine) FetchViaPush(ctx context.Context, qh QueryHit, hit FileHit, dir
 		DisableCompression: true,
 	}
 	client := &http.Client{Transport: transport}
-	res, err := d.FetchWithClient(ctx, dir, client)
+	res, err = d.FetchWithClient(ctx, dir, client)
 	if err != nil {
 		return DownloadResult{}, err
 	}
 	return res, nil
+}
+
+// maxGIVLen bounds the callback line so a hostile connection cannot make
+// the read run on.
+const maxGIVLen = 512
+
+// readGIV reads the callback line a pushed servent sends on the connection
+// it opened back to us: "GIV <index>:<servent GUID hex>/<name>", then a
+// blank line. It fails unless the index is the file this push asked for,
+// and, when the QUERYHIT carried a GUID, unless the GUID matches it. The
+// line is read byte by byte, so no byte past the blank line is consumed
+// and the HTTP exchange that follows starts exactly where the peer does.
+func readGIV(conn net.Conn, hit FileHit, servent [16]byte) error {
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+
+	var line []byte
+	newlines := 0
+	one := make([]byte, 1)
+	for {
+		if len(line) >= maxGIVLen {
+			return fmt.Errorf("GIV line longer than %d bytes", maxGIVLen)
+		}
+		if _, err := io.ReadFull(conn, one); err != nil {
+			return fmt.Errorf("read GIV: %w", err)
+		}
+		line = append(line, one[0])
+		switch one[0] {
+		case '\n':
+			newlines++
+			if newlines == 2 {
+				text := strings.TrimRight(string(line), "\r\n")
+				return checkGIV(text, hit, servent)
+			}
+		case '\r':
+		default:
+			newlines = 0
+		}
+	}
+}
+
+// checkGIV validates one GIV line (without its terminators) against the
+// push that asked for it.
+func checkGIV(text string, hit FileHit, servent [16]byte) error {
+	body, ok := strings.CutPrefix(text, "GIV ")
+	if !ok {
+		return fmt.Errorf("not a GIV line: %q", text)
+	}
+	idx, rest, ok := strings.Cut(body, ":")
+	if !ok {
+		return fmt.Errorf("GIV line has no index separator: %q", text)
+	}
+	index, err := strconv.ParseUint(strings.TrimSpace(idx), 10, 32)
+	if err != nil {
+		return fmt.Errorf("GIV index %q: %w", idx, err)
+	}
+	if uint32(index) != hit.FileIndex {
+		return fmt.Errorf("GIV for file %d, push asked for %d", index, hit.FileIndex)
+	}
+	guidHex, _, _ := strings.Cut(rest, "/")
+	guid, err := hex.DecodeString(strings.TrimSpace(guidHex))
+	if err != nil || len(guid) != 16 {
+		return fmt.Errorf("GIV servent GUID %q is not 16 bytes of hex", guidHex)
+	}
+	if servent != ([16]byte{}) && !bytes.Equal(guid, servent[:]) {
+		return fmt.Errorf("GIV from servent %x, queryhit named %x", guid, servent)
+	}
+	return nil
 }
 
 // Aliases for FetchViaPush.

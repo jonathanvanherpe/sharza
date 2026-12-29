@@ -6,6 +6,50 @@ blocker.
 
 ## Resolved in this cycle
 
+### Gnutella push: gtk-gnutella oracle passes after two fixes (2026-12-29)
+
+`TestGTK_GnutellaPushOracle` runs against gtk-gnutella 1.3.2-31 and reports
+`--- PASS`, not SKIP. The firewalled downloader is simulated on loopback, with
+no network namespace. The seeded file's QUERYHIT advertises a loopback port
+with nothing listening, so the direct fetch is refused (the log shows it), and
+the download can only complete through `FetchViaPush`. The bytes on disk match
+the seed. The oracle is red without either fix below, and was red before them.
+
+Two mismatches surfaced and were fixed:
+
+1. **The PUSH carried a zero servent GUID.** `FetchViaPush` sent
+   `ServentID: [16]byte{}`, and `DecodeQueryHit` did not read the QUERYHIT
+   trailer. A servent treats a PUSH as addressed to itself only when its
+   leading 16 bytes equal its own GUID (gtk `core/routing.c`, `guid_eq(
+   servent_guid, ...)`), so gtk dropped it. The silence showed up as an accept
+   timeout. `QueryHit` now carries `ServentID`, the last 16 bytes after the
+   hits (absent, and so zero, for Sharza's own encoder, which writes no
+   trailer), and the PUSH uses the GUID of the hit it answers.
+2. **The GIV line was not read.** A pushed servent connects back and writes
+   `GIV <index>:<guid hex>/<name>` followed by a blank line, then waits for the
+   GET. `FetchViaPush` sent its HTTP GET straight onto that connection, and the
+   HTTP client parsed `GIV ...` as a status line ("malformed HTTP status code").
+   `readGIV` now reads that line byte by byte, so nothing past the blank line is
+   consumed, and `checkGIV` requires the index the push asked for and, when the
+   QUERYHIT carried one, the matching servent GUID.
+
+Mutation checks (each reverted after the red run):
+
+- `ServentID` set back to zero in `FetchViaPush`: the oracle goes red with
+  `push accept: i/o timeout`.
+- `readGIV` call removed from the callback path: the oracle goes red with
+  `malformed HTTP status code` (the GIV line parsed as a status line).
+- Servent GUID comparison removed from `checkGIV`: `TestCheckGIVRejectsWrongServent`
+  goes red.
+- Trailer read removed from `DecodeQueryHit`: `TestDecodeQueryHitReadsServentIDTrailer`
+  goes red.
+- GIV terminator changed to one newline: `TestReadGIVLeavesHTTPBytesUnread`
+  goes red.
+
+`FetchViaPush` also now logs the direct failure before it pushes, so the
+engine log shows which path won. The search and browse oracles still pass
+with the shared QUERYHIT decoder change.
+
 ### The harness no longer opens PRs for documentation-only cycles
 
 PR #75 changed only `docs/handoff.md` and said so in the handoff itself; the
@@ -315,6 +359,29 @@ Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
 They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
+
+### Gnutella push: what the oracle does not cover
+
+- **The firewalled peer is simulated.** The advertised port is rewritten to a
+  closed loopback port. It does not exercise a real NAT or a QHD push flag. The
+  QUERYHIT trailer's push flag (the "busy/firewalled" bit in the common area) is
+  not parsed, so `FetchViaPush` still tries the direct address first, even for
+  a hit that says it is firewalled. Reading that flag would skip the wasted
+  direct attempt; it is a small follow-up, not a correctness gap.
+- **The PUSH goes out over an arbitrary peer.** `FetchViaPush` picks one peer
+  from the map. A PUSH is meant to travel back along the route the QUERYHIT
+  came by, so with more than one live peer the push may go to the wrong one.
+  The fix needs the Search path to record which peer delivered each hit. The
+  oracle has one peer, so it cannot show this.
+- **The callback address is loopback, so this is not yet a real firewalled
+  download.** `FetchViaPush` listens on 127.0.0.1 and advertises 127.0.0.1 in
+  the PUSH. A remote servent would connect back to its own loopback, so the
+  oracle proves the protocol mechanics but not a push across a network. A
+  production push needs the engine's reachable address, and that address
+  decision (and the netns test that would exercise it) is not taken here.
+- **Out of scope, unchanged:** query forwarding and horizon routing (bullet 4),
+  pong caching (a maintainer call), Gnutella2 (bullet 5), and the default
+  `gnutella_caches`.
 
 ### P4 first slice: ed2k framing only
 

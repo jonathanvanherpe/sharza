@@ -78,9 +78,13 @@ g2.doxu.org specification read alongside Shareaza's implementation.
      is the leg it serves. Running it found two mismatches, both fixed: the
      QUERYHIT codec did not skip per-hit extension blocks, and `BrowseHost`
      returned a deflate-encoded body undecoded. Details in `docs/handoff.md`.
-  3. **Push:** `FetchViaPush` and the PUSH codec exist, with scripted tests.
-     Needs a firewalled-downloader oracle run against gtk-gnutella, which will
-     need a network namespace or a second loopback peer.
+  3. **Push:** passing since 2026-12-29 (`TestGTK_GnutellaPushOracle`,
+     env-gated on `GTK_GNUTELLA_BIN`). The firewalled downloader is simulated
+     on loopback: the QUERYHIT's advertised port is closed, so the direct fetch
+     is refused and the download completes only through PUSH and the GIV
+     callback. Running it found two mismatches, both fixed: the PUSH carried a
+     zero servent GUID, and the GIV line was not read before the GET. Details
+     in `docs/handoff.md`.
   4. **Query forwarding and horizon routing** beyond the direct link. Only the
      direct-peer path is proven.
   5. **Gnutella2 beyond the KHL and bootstrap work:** the G2 tree codec, UDP
