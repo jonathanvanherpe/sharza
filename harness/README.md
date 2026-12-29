@@ -151,6 +151,22 @@ Outside that, edits, builds, tests and pushes to `agent/*` branches are all
 allowed unattended, because an agent that stops to ask about every file write
 is not worth running.
 
+## Stuck-state guards
+
+Two guards keep a branch mishap from turning into a silent, days-long stall:
+
+- Before committing, `sharza-dev.mjs` checks that the checkout is still on the
+  cycle's own `agent/*` branch (`checkCycleBranch`). If another command switched
+  branches while the agent ran, the cycle refuses to commit, notifies, and
+  exits non-zero. The loop's reset cleans up the uncommitted work.
+- If `sharza-dev-loop.sh` cannot fast-forward local `main` from `origin/main`,
+  it sends one high-priority ntfy alert with the git error and recovery steps,
+  then backs off. Repeats with the same error do not re-notify.
+
+**Stop `sharza-dev.service` before doing manual git operations in this repo.**
+The loop runs `git checkout -f -q main` and `git clean -fdq` between cycles,
+which discards uncommitted edits and untracked files.
+
 ## IPv4
 
 `ntfy.mjs` uses `node:http` with an IPv4-pinned DNS lookup rather than
@@ -187,6 +203,8 @@ the dependency is approved.
 ## Files
 
 - `sharza-dev.mjs` — the cycle
+- `sharza-dev.test.mjs` — guards the commit-step branch check
+- `loop.test.mjs` — guards the loop's stuck-fast-forward alert
 - `router.mjs` — model discovery and routing
 - `pr.mjs` — code-change detection and human-readable PR titles/bodies
 - `pr.test.mjs` — guards the docs-only rule and the title fallback
