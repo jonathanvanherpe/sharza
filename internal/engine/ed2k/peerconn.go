@@ -152,10 +152,13 @@ func (e *Engine) dialPeerConn(ctx context.Context, conn net.Conn) (PeerInfo, err
 
 	// Write our HELLO.
 	hello := e.buildPeerHello()
+	// A C2C hello must end with the server IP and port; amuled closes the
+	// connection when they are missing.
+	payload := append(hello.Marshal(), helloServerTrailer[:]...)
 	frame := Frame{
 		Protocol: ProtocolEDonkey,
 		Opcode:   OP_HELLO,
-		Payload:  hello.Marshal(),
+		Payload:  payload,
 	}
 	wl := dialDeadline(ctx)
 	if err := conn.SetWriteDeadline(wl); err != nil {

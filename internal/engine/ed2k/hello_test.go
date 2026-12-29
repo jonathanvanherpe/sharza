@@ -44,3 +44,21 @@ func FuzzHelloAnswer(f *testing.F) {
 		}
 	})
 }
+
+// TestDecodeHelloServerTrailer pins the C2C hello framing amuled requires: the
+// tag list is followed by the sender's server IP and port (6 bytes). Those
+// bytes are accepted; any other trailing length is still rejected.
+func TestDecodeHelloServerTrailer(t *testing.T) {
+	base := Hello{Hash: [16]byte{1}, ClientID: 2, Port: 3}.Marshal()
+	if _, err := DecodeHello(base); err != nil {
+		t.Fatalf("bare hello: %v", err)
+	}
+	if _, err := DecodeHello(append(append([]byte{}, base...), helloServerTrailer[:]...)); err != nil {
+		t.Fatalf("hello with server trailer: %v", err)
+	}
+	for _, n := range []int{1, 5, 7} {
+		if _, err := DecodeHello(append(append([]byte{}, base...), make([]byte, n)...)); err == nil {
+			t.Errorf("hello with %d trailing bytes: want error", n)
+		}
+	}
+}
