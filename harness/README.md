@@ -62,10 +62,22 @@ paths. The brief remains in the body as context. Verification stays in the
 harness's own hands: no agent-written claim about passing checks appears in
 the PR description.
 
-### Pending pull requests, debounce and parallel-work lock
+### Pending pull requests, conflicts, failing checks, and backoff
 
 Open harness PRs are checked through the GitHub REST API, which costs no model
-tokens. When the selector says `WAIT` (the next roadmap item conflicts with a
+tokens. Before selecting new work, the harness also maintains the pending queue:
+
+- a PR with `mergeable_state=dirty` is treated as conflicted; the harness
+  merges `origin/main` into the PR branch, asks an agent to resolve text
+  conflicts if needed, verifies, and pushes the PR branch;
+- a PR whose head SHA has a failing/timed-out/action-required check run is
+  treated as broken; the harness runs an agent on that PR branch to inspect the
+  check logs and fix the cause, verifies, and pushes the fix.
+
+It does this one PR at a time and never merges PRs. If it cannot fix the
+problem, it notifies and leaves the PR for manual review.
+
+When the selector says `WAIT` (the next roadmap item conflicts with a
 pending PR), the harness records `nextPRCheckAt` and sleeps until then without
 running any model. The wait doubles on every `WAIT`, from 1 minute up to **one
 week**, and resets when the set of pending PRs changes.
