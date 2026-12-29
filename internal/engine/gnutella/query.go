@@ -36,6 +36,12 @@ type QueryHit struct {
 	IP       [4]byte
 	Speed    uint32 // little-endian
 	Hits     []FileHit
+	// ServentID is the responding servent's GUID, the last 16 bytes of the
+	// QUERYHIT payload. A PUSH must carry it, because a servent only
+	// treats a PUSH as addressed to itself when the leading 16 bytes match
+	// its own GUID. Zero when the payload has no trailer (Sharza's own
+	// encoder writes none).
+	ServentID [16]byte
 }
 
 // FileHit is a single result in a QUERYHIT.
@@ -159,5 +165,11 @@ func DecodeQueryHit(payload []byte) (QueryHit, error) {
 		}
 	}
 	qh.Hits = hits
+	// Whatever follows the hits is the trailer (vendor code, common area,
+	// then the servent GUID as its final 16 bytes). Anything shorter than
+	// a GUID carries no identity and is left zero.
+	if rest := payload[min(pos, len(payload)):]; len(rest) >= len(qh.ServentID) {
+		copy(qh.ServentID[:], rest[len(rest)-len(qh.ServentID):])
+	}
 	return qh, nil
 }

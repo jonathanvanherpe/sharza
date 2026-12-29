@@ -199,3 +199,33 @@ func FuzzDecodeQueryHit(f *testing.F) {
 		_, _ = DecodeQueryHit(b)
 	})
 }
+// TestDecodeQueryHitReadsServentIDTrailer checks that the servent GUID is
+// the last 16 bytes after the hits, as gtk-gnutella writes it, and that a
+// payload with no trailer (Sharza's own encoder) yields a zero GUID rather
+// than bytes taken from a hit.
+func TestDecodeQueryHitReadsServentIDTrailer(t *testing.T) {
+	guid := [16]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	payload := EncodeQueryHit(QueryHit{Port: 6346, IP: [4]byte{127, 0, 0, 1}, Hits: []FileHit{{FileIndex: 1, FileSize: 5, FileName: "a.bin"}}})
+	// Trailer: vendor code, common-area length and flags, then the GUID.
+	withTrailer := append(append([]byte{}, payload...), []byte("GTKG\x02\x00\x00")...)
+	withTrailer = append(withTrailer, guid[:]...)
+
+	qh, err := DecodeQueryHit(withTrailer)
+	if err != nil {
+		t.Fatalf("DecodeQueryHit: %v", err)
+	}
+	if qh.ServentID != guid {
+		t.Errorf("ServentID = %x, want %x", qh.ServentID, guid)
+	}
+	if len(qh.Hits) != 1 || qh.Hits[0].FileName != "a.bin" {
+		t.Errorf("hits = %+v, want the one hit", qh.Hits)
+	}
+
+	qh, err = DecodeQueryHit(payload)
+	if err != nil {
+		t.Fatalf("DecodeQueryHit without trailer: %v", err)
+	}
+	if qh.ServentID != ([16]byte{}) {
+		t.Errorf("ServentID without trailer = %x, want zero", qh.ServentID)
+	}
+}
