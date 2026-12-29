@@ -38,7 +38,7 @@ import {
   discoverModels,
   refreshModelList,
 } from "./router.mjs";
-import { createPullRequest, parseRemote, compareUrl, resolveGitHubToken, pullRequestState, assignPullRequest } from "./github.mjs";
+import { createPullRequest, parseRemote, compareUrl, resolveGitHubToken, pullRequestState, assignPullRequest, failingChecks } from "./github.mjs";
 import {
   changedPaths,
   parseImplementationReport,
@@ -168,6 +168,79 @@ const VERIFY_COMMANDS = GO
       },
     ]
   : [];
+
+async function resolveFailingPR(pr, { remoteInfo, dryRun }) {
+  const headRef = pr.headRef ?? "";
+  if (!headRef) {
+    console.log(`PR #${pr.number} has failing checks but no head ref; skipping`);
+    return null;
+  }
+  const names = (pr.failedChecks ?? []).map((c) => c.name).join(", ") || "checks";
+  console.log(`PR #${pr.number} (${headRef}) has failing checks: ${names}; attempting fix before new work`);
+  if (dryRun) {
+    console.log(`(dry run: would run an agent on ${headRef} to fix failing checks)`);
+    return null;
+  }
+  if (gitSucceeds(["remote", "get-url", "origin"])) {
+    git(["fetch", "--quiet", "origin", headRef]);
+  }
+  git(["checkout", "-B", `fix-checks-${headRef}`, `origin/${headRef}`]);
+  try {
+    const before = git(["rev-parse", "HEAD"]);
+    const picked = await route({ needsTools: true, difficulty: "normal", exclude: await cooledDown() });
+    const run = await runAgent({
+      model: picked.available ? picked.model : undefined,
+      agent: null,
+      sessionTitle: `sharza: fix failing checks PR #${pr.number}`,
+      timeoutMs: 900_000,
+      prompt:
+        `Fix the failing checks on PR #${pr.number} (${headRef}).\n\n` +
+        `Failing checks: ${names}\n` +
+        `PR: ${pr.url ?? ""}\n\n` +
+        `Use gh to inspect the failing check logs for this PR/branch (gh run list/view/logs as needed). ` +
+        `Make the smallest correct fix, then run the same verify commands as the harness expects: ` +
+        `go build ./..., go vet ./..., go test -race ./... -count=1, CGO_ENABLED=0 go build ./..., and the SPDX header check. ` +
+        `Do not commit and do not push. End by explaining what failed and what you changed.`,
+    });
+    const sid = run.sessionID ?? streamSessionID(run.stdout);
+    if (!run.ok) return sid;
+    const after = git(["rev-parse", "HEAD"]);
+    const changed = git(["status", "--porcelain"]).trim();
+    if (!changed && after === before) {
+      await notify(`Sharza harness saw failing checks on PR #${pr.number} (${names}) but the agent made no changes. Needs a manual fix.`, {
+        title: "Sharza harness",
+        priority: "high",
+        tags: ["warning"],
+        url: pr.url,
+      });
+      return sid;
+    }
+    // Verify before pushing.
+    for (const c of VERIFY_COMMANDS) {
+      execFileSync(c.cmd, c.args, { cwd: REPO, stdio: "ignore", timeout: GIT_TIMEOUT, env: { ...process.env, ...(c.env ?? {}) } });
+    }
+    git(["add", "-A"]);
+    git(["commit", "-q", "-m", `Fix failing checks for PR #${pr.number} (${names})`]);
+    git(["push", "-q", "origin", `HEAD:${headRef}`]);
+    await notify(`Sharza harness pushed a fix for failing checks on PR #${pr.number} (${names}).`, {
+      title: "Sharza harness PR checks fixed",
+      priority: "default",
+      tags: ["white_check_mark"],
+      url: pr.url,
+    });
+    return sid ?? "pushed";
+  } catch (e) {
+    await notify(`Sharza harness could not auto-fix failing checks on PR #${pr.number} (${names}): ${e.message ?? e}. Needs a manual fix.`, {
+      title: "Sharza harness",
+      priority: "high",
+      tags: ["warning"],
+      url: pr.url,
+    });
+    return null;
+  } finally {
+    try { git(["checkout", "-q", "main"]); } catch {}
+  }
+}
 
 async function resolveConflictingPR(pr, { remoteInfo, dryRun }) {
   const headRef = pr.headRef ?? "";
@@ -579,6 +652,7 @@ async function main(argv) {
   // call, never a model call, so checking PR status costs no tokens.
   const prKeyBefore = prSetKey(pendingPRs);
   const conflictedPRs = [];
+  const failingPRs = [];
   if (remoteInfo && token && pendingPRs.length > 0) {
     const stillOpen = [];
     for (const pr of pendingPRs) {
@@ -596,9 +670,13 @@ async function main(argv) {
         const merged = { ...pr, ...st };
         stillOpen.push(merged);
         if (st.mergeableState === "dirty") conflictedPRs.push(merged);
+        else if (merged.headSha) {
+          const failed = await failingChecks({ owner: remoteInfo.owner, repo: remoteInfo.repo, ref: merged.headSha, token });
+          if (failed && failed.length > 0) failingPRs.push({ ...merged, failedChecks: failed });
+        }
       }
     }
-    if (stillOpen.length !== pendingPRs.length || conflictedPRs.length > 0) {
+    if (stillOpen.length !== pendingPRs.length || conflictedPRs.length > 0 || failingPRs.length > 0) {
       pendingPRs.length = 0;
       pendingPRs.push(...stillOpen);
     }
@@ -617,14 +695,22 @@ async function main(argv) {
     );
   }
 
-  // Conflicting PRs are not "pending work to wait behind"; they are a
-  // maintenance problem that blocks merging. Resolve them before selecting new
-  // work so the queue does not pile up conflicts.
+  // Conflicting PRs and failing PR checks are maintenance problems, not work
+  // to wait behind. Fix them before selecting new work so the queue stays
+  // mergeable.
   if (conflictedPRs.length > 0 && !forcedTask) {
     const pr = conflictedPRs[0];
     const sid = await resolveConflictingPR(pr, { remoteInfo, dryRun });
     const conflictResult = `conflict on PR #${pr.number}; attempted merge-from-main (${sid ? "session " + sid : "no session"})`;
     saveState({ ...loadState(), lastResult: conflictResult, pendingPRs, waitDelayMs, nextPRCheckAt: null, gateUntil: null });
+    return 0;
+  }
+  if (failingPRs.length > 0 && !forcedTask) {
+    const pr = failingPRs[0];
+    const sid = await resolveFailingPR(pr, { remoteInfo, dryRun });
+    const names = (pr.failedChecks ?? []).map((c) => c.name).join(", ") || "checks";
+    const result = `failing checks on PR #${pr.number} (${names}); attempted fix (${sid ? "session " + sid : "no session"})`;
+    saveState({ ...loadState(), lastResult: result, pendingPRs, waitDelayMs, nextPRCheckAt: null, gateUntil: null });
     return 0;
   }
 

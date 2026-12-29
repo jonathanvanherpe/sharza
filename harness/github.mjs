@@ -222,6 +222,44 @@ export async function pullRequestState({ owner, repo, number, token, timeoutMs =
 
 
 /**
+ * List recent check runs for a commit/ref.
+ *
+ * @returns {Promise<{ok: boolean, runs: Array<{name: string, status: string, conclusion: string|null, app?: string, url?: string}> , error?: string}>}
+ */
+export async function listCheckRuns({ owner, repo, ref, token, timeoutMs = 20_000 }) {
+  const res = await apiRequest({
+    method: "GET",
+    path: `/repos/${owner}/${repo}/commits/${encodeURIComponent(ref)}/check-runs?per_page=100`,
+    token,
+    timeoutMs,
+  });
+  if (res.status < 200 || res.status >= 300 || !res.json) {
+    return { ok: false, runs: [], error: res.raw };
+  }
+  const runs = Array.isArray(res.json.check_runs) ? res.json.check_runs : [];
+  return {
+    ok: true,
+    runs: runs.map((r) => ({
+      name: r.name ?? "",
+      status: r.status ?? "",
+      conclusion: r.conclusion ?? null,
+      app: r.app?.slug ?? "",
+      url: r.html_url ?? "",
+    })),
+  };
+}
+
+/**
+ * Find failing completed check runs for a ref. Returns null when status is
+ * unknown (API failure) so callers don't act on bad data.
+ */
+export async function failingChecks(opts) {
+  const res = await listCheckRuns(opts);
+  if (!res.ok) return null;
+  return res.runs.filter((r) => r.status === "completed" && ["failure", "timed_out", "action_required", "startup_failure"].includes(r.conclusion));
+}
+
+/**
  * Assign users to a pull request (via the issues endpoint, which is how
  * GitHub models PR assignees).
  *
