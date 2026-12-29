@@ -6,6 +6,44 @@ blocker.
 
 ## Resolved in this cycle
 
+### Gnutella query forwarding: gtk-gnutella multi-hop oracle runs and passes (2026-12-29)
+
+`TestGTK_GnutellaForwardOracle` (`oracle_gtkgnutella_forward_test.go`) runs a
+Sharza leaf, a gtk-gnutella ultrapeer A and a gtk-gnutella ultrapeer B that
+holds the file, all on loopback, against gtk-gnutella 1.3.2-31. It reports
+`--- PASS` (not SKIP) on four consecutive runs. The QUERY goes Sharza, A, B
+and the QUERYHIT comes back B, A, Sharza. The hit names B's port, reaches
+Sharza with `hops == 1` (one relay through A), and the 1234-byte download from
+B matches the seed.
+
+How it is wired, and why:
+
+- **A dials B through `whitelist`, not a host cache.** gtk's outbound dial loop
+  (`hosts.c`) sits entirely behind `!stop_host_get`, and the existing oracles
+  set `stop_host_get = TRUE` because Sharza dials them directly. With it TRUE,
+  gtk never dials anything, which is why the first run never connected A to B.
+  The whitelist dial runs before that gate. So `stop_host_get` stays TRUE and
+  no UHC, DHT or cache path can reach the public swarm.
+- **The hop count is read on the wire at Sharza's end.** `OnQueryHit` does not
+  carry the header, so a loopback tap sits between Sharza and A. It relays bytes
+  unchanged and parses the A-to-Sharza stream (inflating it, since gtk compresses
+  the leaf link) to read each QUERYHIT header. The hop expectation was written
+  down before the run: B answers with hops 0, and A increments it on relay.
+- **Keep-alive is needed.** A query that finds nothing draws no reply, so a
+  quiet link idles out. The oracle uses a 3 s keep-alive and a 30 s idle timeout.
+- **The query is retried for up to 45 s** until a hit from B arrives, because
+  the first query can run before A has B's routing table. A retry only ever
+  returns a hit from B, so this cannot hide a missing B.
+
+**Mutation check: the oracle does not catch the TTL-decrement mutation.** With
+`forwardTTL` returning `ttl` instead of `ttl - 1`, the oracle stays green. The
+cause is the topology: Sharza is only the originator here and never forwards a
+QUERY or relays a QUERYHIT, so the Sharza-side routing code is not on this path.
+The scripted unit tests do catch it, and were confirmed red under the same
+mutation (`TestForwardTTLAndHopsArithmetic`, and
+`TestQueryForwardedWithTTLDecrementAndHopsIncrement`). `routing.go` was restored.
+See the open question below.
+
 ### Gnutella query forwarding: PUSH now follows the QUERYHIT's route (2026-12-29)
 
 Query forwarding and the QUERYHIT reverse path were already in the code. The
@@ -413,14 +451,22 @@ They are listed in `docs/ROADMAP.md` under P1.
   oracle proves the protocol mechanics but not a push across a network. A
   production push needs the engine's reachable address, and that address
   decision (and the netns test that would exercise it) is not taken here.
-- **Query forwarding (bullet 4) has no oracle evidence yet.** It is covered by
-  scripted multi-peer tests over real TCP (`forward_test.go`), not by a
-  gtk-gnutella multi-hop run, so ROADMAP keeps the bullet open. The
-  scripted test is the stand-in the brief named. The natural oracle is a
-  scripted searcher on a Sharza engine that is itself connected outbound to a
-  gtk-gnutella ultrapeer: the query is relayed to gtk and gtk's hit comes back
-  through Sharza. That needs the second hop to be a real servent; it was not
-  attempted in this slice.
+- **Sharza as a relay has no gtk-gnutella oracle.** The leaf-to-two-ultrapeers
+  run (see the resolved entry above) proves the forward path through real gtk
+  servents, but Sharza only originates the query there. Its own relay code
+  (TTL decrement and hops increment on a forwarded QUERY, the reverse-path
+  QUERYHIT relay) is covered only by the scripted tests in `forward_test.go`,
+  which are mutation-checked. Proving it against gtk needs a topology where
+  Sharza is an ultrapeer between two gtk servents. That is a new topology and
+  was not in the brief, so it is a maintainer call.
+- **Roadmap bullet for item 4 is for the maintainer.** `docs/ROADMAP.md` was
+  not edited. Its P1 item 4 still reads as open, but the gtk-gnutella multi-hop
+  oracle now passes. Tick it there, or keep it open for the relay case above.
+- **The forward oracle needs gtk's `whitelist`, not a cache.** The whitelist is
+  gtk's trusted-host list, so gtk treats the Sharza-facing peer differently from
+  a real network peer. That is fine on loopback, but a whitelist-dialled peer is
+  not a faithful stand-in for how gtk meets an untrusted peer in the public
+  swarm.
 - **Routing state is not persisted, and forwarding is not capped.** Reverse,
   servent and seen routes live in memory for `seenTTL` (two minutes) and are
   lost on restart. There is no per-peer forwarding budget, so a busy node relays
@@ -493,8 +539,9 @@ decisions from that slice are worth recording before the next one:
   tests for the wrong-ID and timeout paths. Do not read that as oracle
   verification.
 
-Still out of scope from the brief, each its own slice: QUERY
-forwarding/horizon routing beyond the direct link, push and browse, wiring
+Still out of scope from the brief, each its own slice: horizon routing beyond
+the leaf-to-two-ultrapeers case (the gtk oracle for that case now passes, see
+the resolved entry above), push and browse, wiring
 `Search` into the RPC surface (approved 2026-12-26), and the G2 tree codec / UDP
 transceiver / KHL family.
 
