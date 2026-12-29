@@ -527,6 +527,69 @@ They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
 
+### Gnutella relay oracle: blocked, not passing (2026-12-29)
+
+P1 item 4 ("query forwarding and horizon routing beyond the direct link") is
+**not proven against gtk-gnutella**. `TestGTK_GnutellaRelayOracle`
+(`oracle_gtkgnutella_relay_test.go`) is written for the brief's topology, gtk
+leaf A, Sharza as the ultrapeer relay, gtk ultrapeer B holding the file, with
+a tap on each Sharza link that parses QUERY and QUERYHIT both ways. When
+`GTK_GNUTELLA_BIN` is set it FAILS at the attach step, by design, so the gap
+stays visible. Do not read it as a pass, and do not weaken it to a skip.
+
+The binary is not on `PATH`, but it is here: `~/Projects/sharza-references/gtk-gnutella/src/gtk-gnutella`
+is gtk-gnutella 1.3.2-31 (`--version` confirms). The oracle was run against a
+copy extracted with `dpkg-deb -x` into `/tmp/opencode`, so nothing was
+installed. The existing `TestGTK_GnutellaForwardOracle` still PASSes on that
+binary, so gtk itself is healthy. Three things block the relay leg:
+
+1. **A gtk leaf refuses Sharza as an ultrapeer.** Sharza's 200 reply carries
+   no `X-Ultrapeer`, so gtk answers `204 Shielded leaf node (4 peers max)`
+   (`nodes.c`, `NODE_A_NO_ULTRA`). Adding `X-Ultrapeer: True` moves the refusal
+   on to `403 High Outdegree and Dynamic Querying Required`. gtk's leaf check
+   (`nodes.c` around line 7163) accepts an ultrapeer only when it advertises
+   `X-Degree` at or above `2 * NODE_LEGACY_DEGREE` **and** `X-Dynamic-Querying`.
+   Sharza implements neither. Advertising them without implementing dynamic
+   querying would be a false capability claim on the public swarm, so the
+   change was not made, and the `X-Ultrapeer` change was reverted too (it does
+   nothing for a leaf on its own, and it changes Sharza's public role).
+2. **gtk cannot issue a query headlessly.** The oracle's trigger is the local
+   shell (`gtk-gnutella --shell`, `search add <query>`). In topless builds
+   `gcu_search_gui_new_search` returns FALSE (`src/if/bridge/c2ui.c`, `if
+   (!running_topless) ... else return FALSE`), so the shell answers `400 The
+   search could not be created`. Only a GUI build under a virtual display could
+   originate the query. Neither Xvfb nor a GUI build was set up here.
+3. **The ultrapeer variant is a different decision.** With gtk A as an
+   ultrapeer, which avoids the leaf-only check, the handshake with Sharza
+   completes once Sharza claims `X-Ultrapeer: True` on accept. The trigger in
+   (2) still blocks the query, and in one run the Sharza-to-B link idled out
+   after 30 s, since B answered Sharza's keep-alives as it would a leaf. That
+   variant is a throwaway experiment, not landed, and it needs the public role
+   claim in (1) to be approved first.
+
+Maintainer decision needed, one of:
+
+- **(a)** Implement dynamic querying and an advertised outdegree on the
+  ultrapeer side, then advertise them. This is a real protocol feature and
+  well beyond this slice.
+- **(b)** Run the relay oracle with gtk's GUI build under Xvfb, so `search add`
+  works, and keep the brief's leaf topology. Still needs (a) for the leaf, so
+  it does not unblock on its own.
+- **(c)** Accept the ultrapeer variant (gtk A as ultrapeer), which needs the
+  `X-Ultrapeer: True` accept claim to be approved as Sharza's public role, plus
+  a keep-alive fix for the leaf-claimed link to gtk ultrapeers.
+
+What this cycle did prove, all scripted and mutation-checked, unchanged from
+the earlier slice: the TTL decrement, the hops increment and the reverse-route
+lookup each turn a scripted test red (`TestForwardTTLAndHopsArithmetic`,
+`TestQueryForwardedWithTTLDecrementAndHopsIncrement`,
+`TestQueryHitReturnsAlongReverseRoute`). Those tests were re-run after each
+mutation and reverted. None of that is gtk evidence for the relay.
+
+Out of scope, and unchanged: Gnutella2, per-peer forwarding caps, pong
+caching, persisted routing state, the default `gnutella_caches`, and the
+BitTorrent restart assertion.
+
 ### BitTorrent restart: teardown log noise, not investigated
 
 `TestTorrentSurvivesRestart` now asserts zero peer-fetched bytes after restart
@@ -576,9 +639,9 @@ issue in the test or a real close-path race in the wrapper.
   servents, but Sharza only originates the query there. Its own relay code
   (TTL decrement and hops increment on a forwarded QUERY, the reverse-path
   QUERYHIT relay) is covered only by the scripted tests in `forward_test.go`,
-  which are mutation-checked. Proving it against gtk needs a topology where
-  Sharza is an ultrapeer between two gtk servents. That is a new topology and
-  was not in the brief, so it is a maintainer call.
+  which are mutation-checked. The gtk relay oracle now exists but is blocked:
+  see "Gnutella relay oracle: blocked, not passing" above for the three
+  blockers and the maintainer decision they need.
 - **Roadmap bullet for item 4 is for the maintainer.** `docs/ROADMAP.md` was
   not edited. Its P1 item 4 still reads as open, but the gtk-gnutella multi-hop
   oracle now passes. Tick it there, or keep it open for the relay case above.
