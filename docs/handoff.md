@@ -6,6 +6,78 @@ blocker.
 
 ## Resolved in this cycle
 
+### Gnutella2 UDP: gtk-gnutella oracle passes, and it exposed two wire mismatches (2026-12-29)
+
+`TestGTK_Gnutella2Oracle` (`oracle_gtkgnutella_g2_test.go`) runs gtk-gnutella
+1.3.2-31 in G2 mode (`enable_udp`, `enable_g2`, `max_g2_hubs = 1`,
+`stop_host_get = TRUE`, loopback) and reports `--- PASS` on repeated runs. The
+leg it proves is a G2 keep-alive round trip over UDP: Sharza sends a bare `/PI`
+and gtk answers with a `/PO` from its own port. It is **not** the KHL or
+query/hit round trip the brief named; see the open question below for why.
+
+The oracle was red before the fixes, and it found two mismatches with the wire:
+
+1. **G2 UDP is GND-framed, and Sharza sent bare packets.** gtk
+   (`src/core/udp.c`, `udp_reliable.h`) wraps each G2 message in an 8-byte
+   semi-reliable header: tag `GND`, flags, big-endian sequence number, fragment
+   1-based, fragment count. A bare packet is classified as unknown and dropped.
+   A raw probe confirmed it: a bare `/PI` got no reply, the same `/PI` in a
+   `GND` frame got a `/PO`. `G2UDP` now frames on send and unframes on receive
+   (`encodeG2UDPFrame`/`decodeG2UDPFrame`). Only the single-fragment,
+   unreliable form is taken. The engine's own KHL fetch (`khl.go`,
+   `fetchKHLHosts`) is a second raw G2 UDP path, so it uses the same frame
+   helpers. Without that, the KHLR would have been the datagram gtk drops.
+2. **A zero-length G2 packet did not decode.** gtk writes its `/PO` as control
+   byte `0x08` (length width 0, meaning "zero length, no length field"; gtk
+   `src/core/g2/frame.c`). The decoder rejected length width 0. It now accepts
+   it. The encoder still writes width 1 with a zero length byte, which gtk also
+   accepts, so the encoder is unchanged.
+
+Scripted tests, each mutation-checked:
+- `TestG2UDPSendFramesGND`: the bytes Send puts on the wire (tag, flags 0,
+  fragment 1/1, distinct sequence numbers). Mutation: send the bare packet
+  turns it red, and so does the oracle and `TestEngineDialsKHLEndpointFetchedPeer`.
+- `TestG2UDPAcceptsGTKPO`: gtk's exact captured `/PO` datagram is delivered.
+- `TestG2UDPDropsUnframedDatagram`: a bare packet is not delivered, with a
+  framed sentinel to prove the listener is alive.
+- `TestG2UDPDropsUnsupportedFrames`: fragments, deflated, acknowledgments and
+  unknown critical flags are refused. Mutation: accepting multi-fragment
+  frames (rejecting only count 0 or part 0) turns it red.
+- `TestG2PacketDecodesZeroLengthWidth`: gtk's `/PO` bytes, trailing-byte
+  rejection, and a zero-width child inside a compound. Mutation: restoring the
+  width-0 rejection turns it red, and so does the oracle.
+
+Gnutella 1 is unchanged: the search, browse, push and forward oracles all still
+report `--- PASS` on the same tree.
+
+### Gnutella2 oracle: what the PI/PO leg does not cover (open)
+
+This is the brief's named legs, each checked against gtk-gnutella 1.3.2-31's
+source and left open, not faked:
+
+- **KHL round trip: impossible against this gtk build.** `src/core/g2/node.c`
+  has no `KHLR` handler. It only consumes an unsolicited `/KHL`. So gtk never
+  answers a KHLR, and Sharza's `fetchKHLHosts` cannot be checked against it.
+- **Query/hit round trip: needs a G2 TCP link.** gtk drops a `Q2` that arrives
+  over UDP (`g2_node_handle_q2`: "coming from UDP"). A `QH2` needs a G2 TCP
+  connection, and Sharza has no G2 TCP handshake or link state. That is a new
+  engine piece, not a fix in this slice.
+- **Whole-file transfer: blocked by the same missing link.** A G2 hit is the only
+  way to name a G2 source, so there is no G2 file to fetch yet. G2 stays a
+  whole-file source, and no block mapper is added.
+- **Reliable frames are delivered but not acknowledged.** A frame with the
+  ACKME flag (0x02) is delivered, but no ACK is sent, so gtk would retransmit it.
+  gtk's `/PO` is unreliable, so the oracle does not hit this. The ACK path is a
+  separate item.
+- **Multi-fragment and deflated frames are dropped.** Reassembly and inflation
+  of G2 UDP are not built. gtk fragments large packets, so a big KHLA or hit
+  from gtk would be silently lost until reassembly lands.
+- **`ukhl:` and live G2 population checks**, and the default `gnutella_caches`,
+  stay out of scope, as before.
+- **P1 bullet 5 is not ticked.** `docs/ROADMAP.md` was not touched. The
+  maintainer should decide whether the PI/PO leg meets the bullet, given that the
+  KHL and query/hit legs cannot be reached against this gtk build.
+
 ### BitTorrent: Transmission oracle passes, download direction (2026-12-29)
 
 `TestTransmissionOracle` (`oracle_transmission_test.go`) ran against

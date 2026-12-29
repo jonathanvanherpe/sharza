@@ -86,6 +86,34 @@ func TestG2PacketBigEndian(t *testing.T) {
 	}
 }
 
+// TestG2PacketDecodesZeroLengthWidth pins the packet gtk-gnutella 1.3.2-31
+// actually sends as its keep-alive answer: control byte 0x08 (length width 0,
+// type length 2), then the name "PO" and nothing else. Captured on the wire by
+// the oracle (oracle_gtkgnutella_g2_test.go). The old decoder rejected it.
+func TestG2PacketDecodesZeroLengthWidth(t *testing.T) {
+	got, err := DecodeG2Packet([]byte{0x08, 'P', 'O'})
+	if err != nil {
+		t.Fatalf("decode zero-length /PO: %v", err)
+	}
+	if got.Type != "PO" || got.Compound || len(got.Payload) != 0 || len(got.Children) != 0 {
+		t.Fatalf("got %+v, want an empty /PO", got)
+	}
+	// A zero-width packet has no length field, so bytes after its name are
+	// trailing data, not payload.
+	if _, err := DecodeG2Packet([]byte{0x08, 'P', 'O', 0x01}); err != ErrG2Trailing {
+		t.Fatalf("trailing byte after zero-width packet: err = %v, want ErrG2Trailing", err)
+	}
+	// A zero-width child inside a compound packet must parse as a child.
+	parent := []byte{0x40 | 0x04 | 0x08, 0x03, 'Q', '2', 0x08, 'P', 'O'} // length 3 = the child
+	pkt, err := DecodeG2Packet(parent)
+	if err != nil {
+		t.Fatalf("decode compound with zero-width child: %v", err)
+	}
+	if len(pkt.Children) != 1 || pkt.Children[0].Type != "PO" {
+		t.Fatalf("children = %+v, want one /PO child", pkt.Children)
+	}
+}
+
 func TestG2PacketMalformed(t *testing.T) {
 	cases := [][]byte{
 		{},
