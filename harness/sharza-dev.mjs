@@ -169,6 +169,111 @@ const VERIFY_COMMANDS = GO
     ]
   : [];
 
+async function resolveConflictingPR(pr, { remoteInfo, dryRun }) {
+  const headRef = pr.headRef ?? "";
+  if (!headRef) {
+    console.log(`PR #${pr.number} conflicts but has no head ref; skipping`);
+    return null;
+  }
+  console.log(`PR #${pr.number} (${headRef}) is merge-conflicted with main; attempting to resolve before new work`);
+  if (dryRun) {
+    console.log(`(dry run: would merge origin/main into ${headRef} and push)`);
+    return null;
+  }
+  if (gitSucceeds(["remote", "get-url", "origin"])) {
+    git(["fetch", "--quiet", "origin", "main"]);
+    git(["fetch", "--quiet", "origin", headRef]);
+  }
+  git(["checkout", "-B", `conflict-fix-${headRef}`, `origin/${headRef}`]);
+  let needsCommit = false;
+  try {
+    execFileSync("git", ["merge", "--no-edit", "--no-ff", "origin/main"], {
+      cwd: REPO,
+      encoding: "utf8",
+      timeout: GIT_TIMEOUT,
+      stdio: "pipe",
+    });
+    // Clean merge: git already created the merge commit (--no-edit).
+  } catch (e) {
+    const out = `${e.stdout ?? ""}\n${e.stderr ?? ""}`;
+    const conflicted = out
+      .split("\n")
+      .map((l) => l.match(/CONFLICT.* in (.+)$/)?.[1])
+      .filter(Boolean);
+    const unmerged = gitSucceeds(["diff", "--name-only", "--diff-filter=U"])
+      ? git(["diff", "--name-only", "--diff-filter=U"]).split("\n").filter(Boolean)
+      : [];
+    const files = conflicted.length > 0 ? conflicted : unmerged;
+    if (files.length === 0) {
+      try { git(["merge", "--abort"]); } catch {}
+      console.log(`PR #${pr.number}: merge failed but no conflicted files were reported`);
+      return null;
+    }
+    needsCommit = true;
+    const diff = git(["diff", "--unified=5", "--", ...files], { timeout: GIT_TIMEOUT });
+    const picked = await route({ needsTools: true, difficulty: "normal", exclude: await cooledDown() });
+    const conflictAgent = await runAgent({
+      model: picked.available ? picked.model : undefined,
+      agent: null,
+      sessionTitle: `sharza: resolve merge conflict PR #${pr.number}`,
+      timeoutMs: 900_000,
+      prompt:
+        `Resolve the merge conflict in PR #${pr.number} (${headRef}) against origin/main.\n\n` +
+        `Conflicted files: ${files.join(", ")}\n\n` +
+        `The conflicted diff is:\n${diff.slice(0, 12000)}\n\n` +
+        `Edit the conflicted files to a correct merged result. Keep both sides' intent where possible; ` +
+        `prefer the PR's change when it conflicts with unrelated refactors. ` +
+        `Do not run tests, do not commit, do not push. End by listing the files you changed.`,
+    });
+    if (!conflictAgent.ok) {
+      try { git(["merge", "--abort"]); } catch {}
+      return conflictAgent.sessionID ?? streamSessionID(conflictAgent.stdout);
+    }
+  }
+  // Verify before pushing the resolved merge.
+  let verifyOk = true;
+  for (const c of VERIFY_COMMANDS) {
+    try {
+      execFileSync(c.cmd, c.args, { cwd: REPO, stdio: "ignore", timeout: GIT_TIMEOUT, env: { ...process.env, ...(c.env ?? {}) } });
+    } catch {
+      verifyOk = false;
+      break;
+    }
+  }
+  if (!verifyOk) {
+    try { git(["merge", "--abort"]); } catch {}
+    await notify(`Sharza harness could not auto-resolve merge conflict in PR #${pr.number} (${headRef}): merged result failed verification. Needs a manual fix.`, {
+      title: "Sharza harness",
+      priority: "high",
+      tags: ["warning"],
+      url: pr.url,
+    });
+    return null;
+  }
+  try {
+    git(["add", "-A"]);
+    if (needsCommit) git(["commit", "-q", "--no-edit"]);
+    git(["push", "-q", "origin", `HEAD:${headRef}`]);
+    await notify(`Sharza harness resolved a merge conflict in PR #${pr.number} and pushed ${headRef}.`, {
+      title: "Sharza harness PR conflict resolved",
+      priority: "default",
+      tags: ["white_check_mark"],
+      url: pr.url,
+    });
+    return "pushed";
+  } catch (e) {
+    await notify(`Sharza harness fixed the merge conflict for PR #${pr.number} locally but could not push ${headRef}: ${e.message ?? e}.`, {
+      title: "Sharza harness",
+      priority: "high",
+      tags: ["warning"],
+      url: pr.url,
+    });
+    return null;
+  } finally {
+    try { git(["checkout", "-q", "main"]); } catch {}
+  }
+}
+
 if (!GO) {
   console.error(
     "FATAL: no Go toolchain found. Looked at $GO, $GOROOT/bin, ~/sdk/go/bin, " +
@@ -473,6 +578,7 @@ async function main(argv) {
   // Refresh pending PR state: drop merged/closed ones. This is a GitHub REST
   // call, never a model call, so checking PR status costs no tokens.
   const prKeyBefore = prSetKey(pendingPRs);
+  const conflictedPRs = [];
   if (remoteInfo && token && pendingPRs.length > 0) {
     const stillOpen = [];
     for (const pr of pendingPRs) {
@@ -487,10 +593,12 @@ async function main(argv) {
       } else if (st.state === "closed") {
         // Silently drop closed PRs from pending state; no notification.
       } else {
-        stillOpen.push(pr);
+        const merged = { ...pr, ...st };
+        stillOpen.push(merged);
+        if (st.mergeableState === "dirty") conflictedPRs.push(merged);
       }
     }
-    if (stillOpen.length !== pendingPRs.length) {
+    if (stillOpen.length !== pendingPRs.length || conflictedPRs.length > 0) {
       pendingPRs.length = 0;
       pendingPRs.push(...stillOpen);
     }
@@ -507,6 +615,17 @@ async function main(argv) {
       `pending PR set changed (${prKeyBefore || "none"} -> ${prSetKey(pendingPRs) || "none"}); ` +
         "reset wait and cleared parallel lock",
     );
+  }
+
+  // Conflicting PRs are not "pending work to wait behind"; they are a
+  // maintenance problem that blocks merging. Resolve them before selecting new
+  // work so the queue does not pile up conflicts.
+  if (conflictedPRs.length > 0 && !forcedTask) {
+    const pr = conflictedPRs[0];
+    const sid = await resolveConflictingPR(pr, { remoteInfo, dryRun });
+    const conflictResult = `conflict on PR #${pr.number}; attempted merge-from-main (${sid ? "session " + sid : "no session"})`;
+    saveState({ ...loadState(), lastResult: conflictResult, pendingPRs, waitDelayMs, nextPRCheckAt: null, gateUntil: null });
+    return 0;
   }
 
   // If the selector already found independent work for this exact PR set, the

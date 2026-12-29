@@ -190,7 +190,12 @@ function apiRequest({ method, path, token, body, timeoutMs = 20_000 }) {
 /**
  * Fetch the current state of a pull request.
  *
- * @returns {Promise<{ok: boolean, state: string, merged: boolean, url?: string, error?: string}>}
+ * `mergeable`/`mergeable_state` come from the PR response when GitHub has
+ * computed them (null means unknown). The harness treats only
+ * `mergeable_state === "dirty"` as a real merge conflict to avoid looping on
+ * "blocked"/"unstable" status-check states.
+ *
+ * @returns {Promise<{ok: boolean, state: string, merged: boolean, url?: string, headRef?: string, headSha?: string, mergeable?: boolean|null, mergeableState?: string, error?: string}>}
  */
 export async function pullRequestState({ owner, repo, number, token, timeoutMs = 20_000 }) {
   const res = await apiRequest({
@@ -207,6 +212,10 @@ export async function pullRequestState({ owner, repo, number, token, timeoutMs =
     state: res.json.state ?? "unknown",
     merged: Boolean(res.json.merged),
     url: res.json.html_url,
+    headRef: res.json.head?.ref ?? "",
+    headSha: res.json.head?.sha ?? "",
+    mergeable: typeof res.json.mergeable === "boolean" ? res.json.mergeable : null,
+    mergeableState: res.json.mergeable_state ?? "",
   };
 }
 
