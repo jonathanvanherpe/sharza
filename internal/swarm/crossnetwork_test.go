@@ -64,22 +64,25 @@ func TestCrossNetworkNoDuplicateAndAllVerified(t *testing.T) {
 	}
 }
 
-func TestCrossNetworkWholeFileSourceJoins(t *testing.T) {
+// A whole-file Gnutella source cannot verify blocks in a job that has a
+// verifiable (BitTorrent/ed2k) source. Its completions are refused, so the job
+// is not complete until the verifiable networks fetch the blocks themselves.
+func TestCrossNetworkWholeFileSourceRefused(t *testing.T) {
 	const blockCount = 4
 	sw := New(blockCount*blockmap.DefaultBlockSize, "bt", "ed2k")
 	for i := uint64(0); i < sw.BlockCount(); i++ {
-		if !sw.Complete("gnutella", i, nil) {
-			t.Fatalf("Complete(gnutella, %d) returned false", i)
+		if sw.Complete("gnutella", i, nil) {
+			t.Fatalf("Complete(gnutella, %d) accepted in a job with a verifiable source", i)
 		}
 	}
-	if !sw.IsComplete() {
-		t.Fatal("IsComplete() = false after whole-file source joined")
+	if sw.IsComplete() {
+		t.Fatal("IsComplete() = true after only a Gnutella whole-file source")
 	}
-	if bt := sw.Lease("bt", blockCount); len(bt) != 0 {
-		t.Fatalf("bt re-leased blocks after whole-file completion: %v", bt)
+	if sw.VerifiedCount() != 0 {
+		t.Fatalf("VerifiedCount = %d, want 0", sw.VerifiedCount())
 	}
-	if ed := sw.Lease("ed2k", blockCount); len(ed) != 0 {
-		t.Fatalf("ed2k re-leased blocks after whole-file completion: %v", ed)
+	if bt := sw.Lease("bt", blockCount); len(bt) != blockCount {
+		t.Fatalf("bt leased %d blocks, want %d", len(bt), blockCount)
 	}
 }
 

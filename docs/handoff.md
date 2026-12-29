@@ -648,9 +648,8 @@ Left open, each out of scope for this slice:
 
 - ~~`cmd/sharza-ctl` still prints `verified: yes/no`~~ Resolved below, in the
   CLI slice.
-- The scheduler does not yet check verification before trusting a Gnutella-only
-  job's blocks. The brief forbids treating them as trustworthy, and the swarm
-  already tracks verification per network, so the wiring is a separate slice.
+- ~~The scheduler does not yet check verification before trusting a Gnutella-only
+  job's blocks~~ Resolved in the swarm trust-gate slice below.
 - No oracle check. `gtk-gnutella` is not installed on this host, and the
   supervisor state is not a wire-protocol behaviour, so there was nothing for an
   oracle to compare.
@@ -757,3 +756,60 @@ Left open, each for the maintainer or a follow-up:
 - **Out of scope, unchanged:** push (bullet 3), query forwarding and horizon
   routing (bullet 4), Gnutella2 (bullet 5), default `gnutella_caches`, and live
   `ukhl:` verification.
+
+### P1 explicit unverified job: scheduler trust gate (swarm)
+
+`internal/swarm` now refuses to treat Gnutella blocks as verified once the job
+has a verifiable source. A network that can verify blocks (`bt`, `ed2k`,
+`ed2k2000`) is tracked. While one is tracked, any other network (Gnutella, G2,
+unknown names) is refused in three places. `Lease` returns no blocks.
+`Complete` and `MarkVerified` return false, store nothing, and do not touch the
+canonical map. A refused `Complete` releases only that network's own lease, so a
+verifiable network can still take the block. Verified-by-BitTorrent or
+verified-by-ed2k blocks are unaffected. Covered by four new tests in
+`swarm_test.go` and a rewritten `TestCrossNetworkWholeFileSourceRefused`. That
+test used to assert the opposite, that a Gnutella whole-file source completes a
+BT/ed2k job, which the brief forbids. Mutation check: forcing the gate off turns
+the four new tests red. Reverted.
+
+The gate uses the swarm's own network list, not `verificationOf`. `verificationOf`
+is unexported in `internal/supervisor`, which `swarm` cannot import without
+inverting layering. The brief also keeps `verify.go` read-only. Nothing in
+production feeds the swarm a job's sources yet, so the swarm learns of a
+verifiable source only through `New`, `AddNetwork`, or a BT/ed2k lease or
+completion.
+
+Left open, each for a later slice:
+
+- **Job-level source declaration.** The first contact with a BT source (magnet
+  hash) can happen after Gnutella has already leased or completed blocks. The
+  engine wiring must register the job's verifiable sources up front, decided by
+  `verificationOf`, before Gnutella contributes. A shared, exported predicate, or
+  the supervisor passing the declared sources in, would remove the duplicated
+  "which networks verify" list.
+- **Pure Gnutella-only swarm is still trusted.** With no verifiable network the
+  gate is off, so `Complete("gnutella", ...)` still verifies every block. The
+  gnutella whole-file engine adapter tests (`internal/engine/gnutella`) pin that
+  behaviour, and the brief forbids changing that package. The architecture says a
+  Gnutella-only job cannot be verified, so this needs a maintainer decision and a
+  change to those tests. It is pinned by
+  `TestGnutellaOnlySwarmUnchangedWithoutVerifiableSource`.
+- **Engine adapter still reports completion.** `gnutella.Adapter.Complete` keeps
+  its own `completed` flag and reports success even when the swarm refused the
+  blocks. The adapter is out of scope, so its return value is not yet honest in
+  a gated job.
+- **Direct store access bypasses the gate.** `Swarm.BlockStore` is exported, so
+  `BlockStore.MarkVerified` and `PutBlock` skip the swarm check. Nothing in the
+  tree does this for Gnutella today.
+- **Race window.** The gate reads the network list under the swarm lock at each
+  call, so a verifiable network tracked concurrently with a Gnutella completion
+  can let that one completion through. The brief's tests are sequential.
+- **Pre-existing `gofmt` drift in `swarm.go`.** `NewCoordinator` alignment and a
+  missing final newline were already there before this slice, so they were not
+  reformatted, to keep the diff scoped.
+- No oracle check. This is supervisor and scheduler state, not wire behaviour, so
+  there is nothing for amuled, gtk-gnutella or a BitTorrent client to compare.
+- Out of scope, unchanged: `verified` stored field (still unread by the
+  scheduler), Push oracle (bullet 3), query forwarding and horizon routing
+  (bullet 4), G2 beyond KHL (bullet 5), default `gnutella_caches`, live `ukhl:`
+  verification, and Level 2 leased scheduling.

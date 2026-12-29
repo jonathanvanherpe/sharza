@@ -16,8 +16,24 @@ import (
 	"github.com/jonathanvanherpe/sharza/internal/scheduler"
 )
 
+// blockVerifiers are the networks that can verify a block against its own
+// content hashes (BitTorrent SHA-1 pieces, eDonkey MD4 parts). Every other
+// network, Gnutella and G2 included, supplies no per-block hashes.
+var blockVerifiers = map[string]struct{}{
+	"bt":       {},
+	"ed2k":     {},
+	"ed2k2000": {},
+}
+
 // Swarm is a thread-safe cross-network swarm controller over a canonical
 // block map, a verified block store and a lease scheduler.
+//
+// Trust gate: once any block-verifying network is tracked, the job has a
+// verifiable source, and the other networks (Gnutella, G2) may no longer
+// contribute verified blocks. Their leases are refused, and their completions
+// and verification marks are rejected without storing bytes or touching the
+// canonical map. A swarm with no verifiable network keeps its previous
+// behaviour. See ARCHITECTURE "Content identity".
 type Swarm struct {
 	mu sync.Mutex
 
@@ -180,6 +196,26 @@ func (sw *Swarm) trackNetworkLocked(network string) {
 	sw.netOrder = append(sw.netOrder, network)
 }
 
+// refused reports whether network's contributions must not be trusted as
+// verified blocks in this swarm. See the trust gate on Swarm.
+func (sw *Swarm) refused(network string) bool {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.refusedLocked(network)
+}
+
+func (sw *Swarm) refusedLocked(network string) bool {
+	if _, ok := blockVerifiers[network]; ok {
+		return false
+	}
+	for n := range sw.networks {
+		if _, ok := blockVerifiers[n]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // AddNetwork registers a participating network.
 func (sw *Swarm) AddNetwork(network string) { sw.trackNetwork(network) }
 
@@ -303,7 +339,7 @@ func (sw *Swarm) FileSize() uint64 {
 // network. Blocks already verified or leased (by any network) are excluded.
 func (sw *Swarm) Lease(network string, n int) []uint64 {
 	sw.trackNetwork(network)
-	if sw.Scheduler == nil {
+	if sw.Scheduler == nil || sw.refused(network) {
 		return []uint64{}
 	}
 	return sw.Scheduler.Lease(network, n)
@@ -337,7 +373,9 @@ func (sw *Swarm) TakeBlocks(network string, n int) []uint64 { return sw.Lease(ne
 
 // Complete stores data for block, marks it verified for network, releases any
 // lease, and updates the canonical map. Returns false if the block is out of
-// range or was already completed.
+// range, was already completed, or network is refused by the trust gate. A
+// refused completion stores nothing and only releases network's own lease, so
+// a verifiable network can still take the block.
 func (sw *Swarm) Complete(network string, block uint64, data []byte) bool {
 	sw.trackNetwork(network)
 	bs := sw.BlockStore
@@ -345,6 +383,12 @@ func (sw *Swarm) Complete(network string, block uint64, data []byte) bool {
 		return false
 	}
 	if block >= bs.BlockCount() {
+		return false
+	}
+	if sw.refused(network) {
+		if sw.Scheduler != nil {
+			sw.Scheduler.Release(network, []uint64{block})
+		}
 		return false
 	}
 	// duplicate completion guard
@@ -381,9 +425,10 @@ func (sw *Swarm) CompleteBlocks(network string, blocks []uint64, data [][]byte) 
 }
 
 // MarkVerified marks a block verified for network (without storing bytes).
+// A network refused by the trust gate cannot verify anything.
 func (sw *Swarm) MarkVerified(network string, block uint64) bool {
 	sw.trackNetwork(network)
-	if sw.BlockStore == nil {
+	if sw.BlockStore == nil || sw.refused(network) {
 		return false
 	}
 	return sw.BlockStore.MarkVerified(block, network)
