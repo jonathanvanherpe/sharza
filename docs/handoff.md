@@ -590,6 +590,15 @@ Out of scope, and unchanged: Gnutella2, per-peer forwarding caps, pong
 caching, persisted routing state, the default `gnutella_caches`, and the
 BitTorrent restart assertion.
 
+### BitTorrent restart: teardown log noise, not investigated
+
+`TestTorrentSurvivesRestart` now asserts zero peer-fetched bytes after restart
+(via `TorrentStats.ConnStats.BytesReadUsefulData`), and a mutation that deletes
+the restored data before restart turns it red. Under `-race` the run prints
+`error marking piece complete ... err="... closed"` while clients shut down. It
+does not fail the test. Not investigated: whether it is a teardown ordering
+issue in the test or a real close-path race in the wrapper.
+
 ### BitTorrent oracle: upload direction and the mutation target
 
 - **Upload direction has no oracle.** `TestTransmissionOracle` only makes
