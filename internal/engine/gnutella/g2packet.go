@@ -31,7 +31,8 @@ const (
 // ErrG2Truncated is returned when input ends before a complete packet.
 var ErrG2Truncated = errors.New("gnutella: truncated G2 packet")
 
-// ErrG2BadLengthWidth is returned when the length-width field is zero.
+// ErrG2BadLengthWidth is returned when the length-width field is out of range.
+// A zero width is valid (a zero-length packet), so this is not returned for it.
 var ErrG2BadLengthWidth = errors.New("gnutella: invalid G2 length width")
 
 // ErrG2BadTypeLen is returned when the type-code length field is invalid.
@@ -151,8 +152,11 @@ func decodeG2Packet(data []byte) (*G2Packet, int, error) {
 	if first == 0 {
 		return nil, 0, errors.New("gnutella: zero G2 packet header")
 	}
+	// A length width of zero is legal: it marks a zero-length packet (no
+	// children and no payload) and carries no length field. gtk-gnutella
+	// writes its /PO this way (src/core/g2/frame.c), so it must decode.
 	nLenLen := int((first & 0xC0) >> 6)
-	if nLenLen == 0 || nLenLen > 3 {
+	if nLenLen > 3 {
 		return nil, 0, ErrG2BadLengthWidth
 	}
 	nTypeLen := int((first & 0x38) >> 3)

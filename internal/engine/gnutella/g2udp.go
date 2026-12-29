@@ -4,6 +4,7 @@ package gnutella
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +15,50 @@ import (
 // G2UDPHandler is the callback invoked for each successfully decoded
 // datagram. remote is the sender's address.
 type G2UDPHandler func(remote net.Addr, pkt *G2Packet)
+
+// Gnutella2 datagrams are not bare G2 packets on the wire. gtk-gnutella
+// (src/core/udp.c, udp_reliable.h) wraps each G2 message in an 8-byte
+// semi-reliable header: the tag "GND", a flags byte, a big-endian 16-bit
+// sequence number, the 1-based fragment number and the fragment count. A count
+// of zero marks an acknowledgment. This transceiver sends and accepts only the
+// single-fragment, unreliable form, which is what gtk sends for a /PO. Any
+// other form is dropped, and that is recorded in docs/handoff.md as open.
+const (
+	g2UDPTag          = "GND"
+	g2UDPHeaderLen    = 8
+	g2UDPFlagDeflated = 0x01
+	g2UDPCriticalMask = 0x0c
+)
+
+// errG2UDPFrame is returned for a datagram this transceiver does not take.
+var errG2UDPFrame = errors.New("gnutella: unsupported G2 UDP frame")
+
+// encodeG2UDPFrame wraps one encoded G2 packet as a single-fragment frame.
+func encodeG2UDPFrame(seq uint16, body []byte) []byte {
+	out := make([]byte, g2UDPHeaderLen, g2UDPHeaderLen+len(body))
+	copy(out, g2UDPTag)
+	binary.BigEndian.PutUint16(out[4:6], seq)
+	out[6] = 1 // fragment number, 1-based
+	out[7] = 1 // fragment count
+	return append(out, body...)
+}
+
+// decodeG2UDPFrame returns the packet bytes of a single-fragment, unreliable
+// frame. Acknowledgments, fragments, deflated payloads and unknown critical
+// flags are refused.
+func decodeG2UDPFrame(b []byte) ([]byte, error) {
+	if len(b) < g2UDPHeaderLen || string(b[:3]) != g2UDPTag {
+		return nil, errG2UDPFrame
+	}
+	flags, part, count := b[3], b[6], b[7]
+	if flags&g2UDPCriticalMask != 0 || flags&g2UDPFlagDeflated != 0 {
+		return nil, errG2UDPFrame
+	}
+	if count != 1 || part != 1 {
+		return nil, errG2UDPFrame
+	}
+	return b[g2UDPHeaderLen:], nil
+}
 
 // G2UDP is a stdlib-only UDP transceiver for Gnutella2 packets. It binds
 // a UDP port, encodes outgoing packets with EncodeG2Packet, and decodes
@@ -44,6 +89,8 @@ type G2UDP struct {
 	laddr  net.Addr
 	closed bool
 	cancel context.CancelFunc
+	// seq numbers outgoing frames; its only contract is uniqueness per socket.
+	seq uint16
 	// stored handler snapshot for receive loop
 }
 
@@ -234,17 +281,20 @@ func (u *G2UDP) Send(ctx context.Context, addr any, pkt *G2Packet) error {
 	}
 	u.mu.Lock()
 	conn := u.conn
+	seq := u.seq
+	u.seq++
 	u.mu.Unlock()
 	if conn == nil {
 		return errors.New("gnutella: G2UDP not bound")
 	}
+	frame := encodeG2UDPFrame(seq, data)
 	// Respect context deadline if any.
 	if ctx != nil {
 		if dl, ok := ctx.Deadline(); ok {
 			_ = conn.SetWriteDeadline(dl)
 		}
 	}
-	_, err = conn.WriteTo(data, ra)
+	_, err = conn.WriteTo(frame, ra)
 	return err
 }
 
@@ -306,9 +356,15 @@ func (u *G2UDP) Run(ctxs ...context.Context) error {
 			}
 			return err
 		}
-		pkt, err := DecodeG2Packet(buf[:n])
+		// Unframed, fragmented, acknowledgment-only and malformed datagrams
+		// are all dropped here.
+		body, err := decodeG2UDPFrame(buf[:n])
 		if err != nil {
-			// malformed datagram: drop
+			continue
+		}
+		pkt, err := DecodeG2Packet(body)
+		if err != nil {
+			// malformed packet: drop
 			continue
 		}
 		// copy payload safety

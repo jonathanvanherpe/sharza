@@ -188,10 +188,12 @@ func fetchKHLHosts(ctx context.Context, addr string, allowLoopback bool) ([]KHLH
 	}
 	defer conn.Close()
 
-	data, err := EncodeG2Packet(NewKHLRequest())
+	body, err := EncodeG2Packet(NewKHLRequest())
 	if err != nil {
 		return nil, err
 	}
+	// G2 UDP is GND-framed on the wire (see g2udp.go); a bare KHLR is dropped.
+	data := encodeG2UDPFrame(0, body)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -219,7 +221,11 @@ func fetchKHLHosts(ctx context.Context, addr string, allowLoopback bool) ([]KHLH
 			}
 			continue
 		}
-		pkt, err := DecodeG2Packet(buf[:n])
+		body, err := decodeG2UDPFrame(buf[:n])
+		if err != nil {
+			continue
+		}
+		pkt, err := DecodeG2Packet(body)
 		if err != nil {
 			continue
 		}
