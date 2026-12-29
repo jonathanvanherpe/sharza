@@ -3,8 +3,77 @@
 package gnutella
 
 import (
+	"bytes"
+	"encoding/binary"
 	"testing"
 )
+
+// queryHitRecord builds one QUERYHIT result-set record the way a real
+// servent writes it: index, size, the NUL-terminated name, then the
+// NUL-terminated extension block. ext is the extension block without its
+// terminator.
+func queryHitRecord(index, size uint32, name, ext string) []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, index)
+	b = binary.LittleEndian.AppendUint32(b, size)
+	b = append(b, name...)
+	b = append(b, 0x00)
+	b = append(b, ext...)
+	b = append(b, 0x00)
+	return b
+}
+
+// TestDecodeQueryHitSkipsExtensionBlocks covers the record gtk-gnutella
+// sends for every hit: after the name comes an extension block, here a
+// SHA1 URN followed by a 0x1C-separated binary extension. A decoder that
+// does not consume the block reads the next hit's header as a name, which
+// is what garbled the second file in the oracle browse.
+func TestDecodeQueryHitSkipsExtensionBlocks(t *testing.T) {
+	payload := []byte{2, 0x96, 0x1b, 127, 0, 0, 1, 0x10, 0, 0, 0}
+	payload = append(payload, queryHitRecord(1, 1234, "sharzabrowse-a.bin",
+		"urn:sha1:TSWPVVMAKOR5K6S352UBH6E7QHPACK66\x1c\xc3\x02TTX\x81\xff")...)
+	payload = append(payload, queryHitRecord(2, 777, "sharzabrowse-b.bin", "")...)
+	payload = append(payload, make([]byte, 16)...) // servent GUID trailer
+
+	qh, err := DecodeQueryHit(payload)
+	if err != nil {
+		t.Fatalf("DecodeQueryHit: %v", err)
+	}
+	want := []FileHit{
+		{FileIndex: 1, FileSize: 1234, FileName: "sharzabrowse-a.bin"},
+		{FileIndex: 2, FileSize: 777, FileName: "sharzabrowse-b.bin"},
+	}
+	if len(qh.Hits) != len(want) {
+		t.Fatalf("hits = %+v, want %+v", qh.Hits, want)
+	}
+	for i := range want {
+		if qh.Hits[i] != want[i] {
+			t.Errorf("hit %d = %+v, want %+v", i, qh.Hits[i], want[i])
+		}
+	}
+}
+
+// TestDecodeQueryHitMissingExtensionTerminator refuses a record whose
+// extension block never ends: the codec cannot find the next hit.
+func TestDecodeQueryHitMissingExtensionTerminator(t *testing.T) {
+	payload := []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	payload = append(payload, 1, 0, 0, 0, 5, 0, 0, 0)
+	payload = append(payload, "file\x00urn:sha1:AAAA"...) // no closing NUL
+	if _, err := DecodeQueryHit(payload); err == nil {
+		t.Fatal("DecodeQueryHit accepted an unterminated extension block")
+	}
+}
+
+// TestEncodeQueryHitWritesExtensionBlock pins the encoder to the same record
+// shape the decoder reads: an empty extension block after the name, so a
+// real peer does not parse our next hit as part of this one.
+func TestEncodeQueryHitWritesExtensionBlock(t *testing.T) {
+	enc := EncodeQueryHit(QueryHit{Hits: []FileHit{{FileIndex: 7, FileSize: 9, FileName: "a"}}})
+	want := queryHitRecord(7, 9, "a", "")
+	if !bytes.Equal(enc[11:], want) {
+		t.Errorf("record = %q, want %q", enc[11:], want)
+	}
+}
 
 func TestEncodeDecodeQueryRoundTrip(t *testing.T) {
 	q := Query{MinSpeed: 1000, Search: "test.mp3"}

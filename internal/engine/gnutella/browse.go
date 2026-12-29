@@ -6,8 +6,8 @@ package gnutella
 // a listing of the files it shares.
 //
 // Two entry points live here. BrowseHost is the transport slice: it
-// returns the response body verbatim with its Content-Type, trying
-// /gnutella/browse/v1 first and then the legacy root /. Browse is the
+// returns the response body with its Content-Type (inflated when the peer
+// deflated it), trying /gnutella/browse/v1 first and then the legacy root /. Browse is the
 // Gnutella 1 requester: it GETs / with Accept: application/x-gnutella-packets,
 // parses the returned stream of QUERYHIT descriptors with the package
 // codec, and returns the file list. Browse does not route, cache or
@@ -15,12 +15,14 @@ package gnutella
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/jonathanvanherpe/sharza/internal/version"
 )
@@ -35,10 +37,10 @@ var browseAcceptValues = []string{
 }
 
 // defaultBrowseClient performs one browse GET. It reuses the engine's
-// dial timeout, refuses to wait on a peer that accepts and never sends
-// headers, and keeps the body on the wire untouched: a transparently
-// decompressed body would not be the bytes the peer sent, and the
-// caller is what decides whether to inflate a deflate-encoded response.
+// dial timeout and refuses to wait on a peer that accepts and never sends
+// headers. DisableCompression stops the transport decompressing behind
+// our back: browseOnce inflates a Content-Encoding: deflate body itself,
+// because BrowseHost returns no encoding to its caller.
 var defaultBrowseClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
@@ -55,7 +57,9 @@ var defaultBrowseClient = &http.Client{
 // The request is first sent to /gnutella/browse/v1; if that path is
 // refused (a non-2xx status), it is retried against /. The headers
 // follow the servent convention: User-Agent, the selected Accept,
-// Accept-Encoding: deflate, and Connection: close.
+// Accept-Encoding: deflate, and Connection: close. A body the peer sent
+// with Content-Encoding: deflate is inflated before it is returned, so
+// the body is the listing itself whichever way the peer compressed it.
 func BrowseHost(ctx context.Context, client *http.Client, addr string, accept int) ([]byte, string, error) {
 	if client == nil {
 		client = defaultBrowseClient
@@ -110,7 +114,24 @@ func browseOnce(ctx context.Context, client *http.Client, addr, path, accept str
 	if err != nil {
 		return nil, "", resp.StatusCode, fmt.Errorf("gnutella: browse %s: %w", rawURL, err)
 	}
+	if browseWantsDeflate(resp.Header.Get("Content-Encoding")) {
+		body, err = io.ReadAll(newInflateReader(bytes.NewReader(body)))
+		if err != nil {
+			return nil, "", resp.StatusCode, fmt.Errorf("gnutella: browse %s: inflate: %w", rawURL, err)
+		}
+	}
 	return body, resp.Header.Get("Content-Type"), resp.StatusCode, nil
+}
+
+// browseWantsDeflate reports whether a Content-Encoding value names deflate.
+// The value is a token list, matched case-insensitively, as HTTP writes it.
+func browseWantsDeflate(v string) bool {
+	for _, tok := range strings.Split(v, ",") {
+		if strings.EqualFold(strings.TrimSpace(tok), "deflate") {
+			return true
+		}
+	}
+	return false
 }
 // ErrBrowseMalformed reports a browse response that is not a well-formed
 // stream of QUERYHIT descriptors: a truncated packet, a packet of another

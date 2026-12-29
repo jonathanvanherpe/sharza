@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 const (
@@ -97,15 +98,14 @@ func EncodeQueryHit(qh QueryHit) []byte {
 	copy(out[3:7], qh.IP[:])
 	binary.LittleEndian.PutUint32(out[7:11], qh.Speed)
 	for _, hit := range qh.Hits {
-		// append file index (4 LE), file size (4 LE), name + NUL
-		name := hit.FileName
-		if name == "" || name[len(name)-1] != '\x00' {
-			name = name + "\x00"
-		}
-		hdr := make([]byte, 8+len(name))
+		// append file index (4 LE), file size (4 LE), name + NUL, then an
+		// empty extension block (its own NUL). The block is part of the
+		// record: a peer reads the next hit only after it.
+		name := strings.TrimSuffix(hit.FileName, "\x00")
+		hdr := make([]byte, 8+len(name)+2)
 		binary.LittleEndian.PutUint32(hdr[0:4], hit.FileIndex)
 		binary.LittleEndian.PutUint32(hdr[4:8], hit.FileSize)
-		copy(hdr[8:], []byte(name))
+		copy(hdr[8:], name)
 		out = append(out, hdr...)
 	}
 	return out
@@ -143,6 +143,16 @@ func DecodeQueryHit(payload []byte) (QueryHit, error) {
 		}
 		hit.FileName = string(nameBytes[:nulIdx])
 		pos += nulIdx + 1
+		// The extension block follows the name and ends with a NUL; it is
+		// empty when that NUL comes straight away. gtk-gnutella writes a
+		// SHA1 URN (and binary extension data) here for every hit, so skip
+		// it to reach the next hit.
+		extBytes := payload[pos:]
+		extIdx := bytes.IndexByte(extBytes, 0x00)
+		if extIdx < 0 {
+			return QueryHit{}, fmt.Errorf("%w: hit %d missing extension terminator", ErrQueryHitBadFormat, i)
+		}
+		pos += extIdx + 1
 		hits = append(hits, hit)
 		if pos > len(payload) {
 			break

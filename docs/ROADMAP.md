@@ -72,9 +72,12 @@ g2.doxu.org specification read alongside Shareaza's implementation.
      (`TestGTK_GnutellaOracle`, env-gated on `GTK_GNUTELLA_BIN`). It is
      loopback-only with gtk-gnutella in ultrapeer mode, because the stock leaf
      mode refuses a leaf peer. Keep it passing; it is the P1 exit-gate evidence.
-  2. **Browse:** `browse.go` exists and has scripted tests, but no gtk-gnutella
-     oracle run. Add a controlled loopback browse against gtk-gnutella, then
-     check the `/gnutella/browse/v1` path against what gtk-gnutella serves.
+  2. **Browse:** passing since 2026-12-26 (`TestGTK_GnutellaBrowseOracle`,
+     env-gated on `GTK_GNUTELLA_BIN`). gtk-gnutella refuses
+     `/gnutella/browse/v1` with 400, so `BrowseHost` falls back to `/`, which
+     is the leg it serves. Running it found two mismatches, both fixed: the
+     QUERYHIT codec did not skip per-hit extension blocks, and `BrowseHost`
+     returned a deflate-encoded body undecoded. Details in `docs/handoff.md`.
   3. **Push:** `FetchViaPush` and the PUSH codec exist, with scripted tests.
      Needs a firewalled-downloader oracle run against gtk-gnutella, which will
      need a network namespace or a second loopback peer.

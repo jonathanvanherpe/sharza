@@ -8,9 +8,13 @@ package gnutella
 // would take; nothing here reaches the network.
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -130,6 +134,49 @@ func TestBrowseHostSuccessBody(t *testing.T) {
 	}
 	if ct != "application/x-gnutella-packets" {
 		t.Errorf("content type = %q", ct)
+	}
+}
+
+// TestBrowseHostInflatesDeflateBody is the scripted mirror of the gtk-gnutella
+// oracle. BrowseHost asks for Accept-Encoding: deflate, and gtk-gnutella then
+// answers with Content-Encoding: deflate and a zlib-wrapped listing. The
+// returned body must be the plain packet stream, not the wire bytes, because
+// BrowseHost does not report the encoding to its caller.
+func TestBrowseHostInflatesDeflateBody(t *testing.T) {
+	plain := browsePacket(t, FileHit{FileIndex: 1, FileSize: 42, FileName: "x.bin"})
+	encoders := map[string]func(w *bytes.Buffer) (io.WriteCloser, error){
+		"zlib": func(w *bytes.Buffer) (io.WriteCloser, error) { return zlib.NewWriter(w), nil },
+		"raw":  func(w *bytes.Buffer) (io.WriteCloser, error) { return flate.NewWriter(w, flate.DefaultCompression) },
+	}
+	for name, newWriter := range encoders {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/x-gnutella-packets")
+				if !strings.Contains(r.Header.Get("Accept-Encoding"), "deflate") {
+					_, _ = w.Write(plain)
+					return
+				}
+				var buf bytes.Buffer
+				zw, err := newWriter(&buf)
+				if err != nil {
+					t.Errorf("encoder: %v", err)
+					return
+				}
+				_, _ = zw.Write(plain)
+				_ = zw.Close()
+				w.Header().Set("Content-Encoding", "deflate")
+				_, _ = w.Write(buf.Bytes())
+			}))
+			defer srv.Close()
+
+			body, _, err := BrowseHost(context.Background(), nil, browseAddr(t, srv), 1)
+			if err != nil {
+				t.Fatalf("BrowseHost: %v", err)
+			}
+			if !bytes.Equal(body, plain) {
+				t.Fatalf("body is %d bytes (%q...), want the %d-byte plain listing", len(body), body[:min(len(body), 8)], len(plain))
+			}
+		})
 	}
 }
 
