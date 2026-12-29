@@ -1488,3 +1488,36 @@ Open questions (out of scope for this slice):
 - P1 bullets 4 (query forwarding oracle) and 5 (G2 oracle) are still open in the
   roadmap while P1's exit gate appears met. Raise with the maintainer separately.
 - The uncommitted `internal/engine/gnutella/` edits noted above were left alone.
+
+### P1 explicit unverified job: web UI half (2026-12-30)
+
+The RPC field and its derivation (`verificationOf`, CLI half above) were already
+in place, but the web layer never reached the browser. `internal/web` decoded
+`sharza.jobs.list` into `[]store.Job`, which drops `verification`, on both
+`/api/jobs` and the `/api/events` websocket snapshot. Every job therefore read as
+unverified in the UI, including BitTorrent jobs. Both decodes now use
+`[]supervisor.JobView`. The stored `verified` field and the derivation are
+unchanged; no schema or dependency change.
+
+The Transfers panel renders a `verified` or `unverified` badge per job. When any
+job is unverified, a one-line note under the table says no verifiable source
+exists and that its blocks are not trusted as verified. The Jobs panel still
+shows the plain text label; it is not changed.
+
+Covered by `TestJobsEndpointCarriesVerification`,
+`TestEventsSnapshotCarriesVerification` and
+`TestShellShowsUnverifiedBadgeAndExplanation` in `internal/web/web_test.go`. The
+last is a string check on the served page, since the UI has no JS test harness;
+the inline script was syntax-checked with `node --check`, not run in a browser.
+Mutation checks: forcing `verificationOf` to `unverified` turns the web and
+supervisor list tests red; reverting either `[]supervisor.JobView` decode (HTTP or
+websocket) turns the matching payload test red. All reverted.
+
+Left open, each out of scope for this slice:
+
+- No browser run of the Transfers panel. A Firefox or Playwright screenshot
+  against a live daemon would confirm the layout; it was not done here.
+- The ROADMAP bullet "explicit unverified job state" now has its UI, CLI and
+  swarm halves, but the bullet is still listed. The maintainer should tick it
+  and say which P1 bullets remain.
+- Scheduler gating and `gnutella_caches` / live `ukhl:` verification: unchanged.

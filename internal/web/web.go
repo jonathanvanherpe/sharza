@@ -20,10 +20,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/jonathanvanherpe/sharza/internal/role"
 	"github.com/jonathanvanherpe/sharza/internal/rpc"
-	"github.com/jonathanvanherpe/sharza/internal/store"
-	"github.com/gorilla/websocket"
 	"github.com/jonathanvanherpe/sharza/internal/supervisor"
 )
 
@@ -159,7 +158,10 @@ func statusHandler(socketPath string) http.HandlerFunc {
 
 func jobsHandler(socketPath string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var out []store.Job
+		// Decode the supervisor's view, not the stored job: the verification
+		// decision lives only on JobView, and dropping it here would make
+		// every job look unverified in the UI.
+		var out []supervisor.JobView
 		if err := callRPC(socketPath, rpc.MethodJobsList, nil, &out); err != nil {
 			writeError(w, err)
 			return
@@ -291,7 +293,7 @@ func eventsHandler(socketPath string) http.HandlerFunc {
 				_ = conn.WriteJSON(map[string]any{"error": err.Error()})
 				continue
 			}
-			var jobs []store.Job
+			var jobs []supervisor.JobView
 			if err := callRPC(socketPath, rpc.MethodJobsList, nil, &jobs); err != nil {
 				jobs = nil
 			}

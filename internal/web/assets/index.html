@@ -77,6 +77,16 @@
   .down { color: var(--bad); }
   .paused { color: var(--warn); }
   .unverified { color: var(--warn); }
+  .badge {
+    display: inline-block;
+    padding: 0 7px;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .badge.verified { color: var(--ok); }
+  .badge.unverified { color: var(--warn); }
   .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
   #error { color: var(--bad); }
   button {
@@ -255,6 +265,17 @@ async function refresh() {
         }).join('') + '</tbody></table>'
       : 'no jobs yet';
 
+    // The supervisor decides verification (see supervisor.verificationOf);
+    // the UI only renders it. Anything other than "verified" is shown as
+    // unverified, so a missing field can never claim verification.
+    const verifyBadge = j => j.verification === 'verified'
+      ? '<span class="badge verified">verified</span>'
+      : '<span class="badge unverified">unverified</span>';
+    const unverifiedJobs = jobs.filter(j => j.verification !== 'verified').length;
+    const verifyNote = unverifiedJobs
+      ? `<p class="note"><span class="badge unverified">unverified</span> ${unverifiedJobs === 1 ? 'this job has' : unverifiedJobs + ' jobs have'} no verifiable source (Gnutella has no content hash), so its blocks are not trusted as verified.</p>`
+      : '';
+
     document.getElementById('transfers').innerHTML = jobs.length
       ? `<table><thead><tr><th>id</th><th>name</th><th>state</th><th>progress</th><th>verified</th></tr></thead><tbody>` +
         jobs.map(j => {
@@ -266,9 +287,9 @@ async function refresh() {
             <td>${esc(j.name)}</td>
             <td class="${j.state === 'completed' ? 'up' : j.state === 'failed' ? 'down' : j.state === 'paused' ? 'paused' : ''}">${esc(j.state)}</td>
             <td>${progress}</td>
-            <td class="${j.verification === 'verified' ? 'up' : 'unverified'}">${j.verification === 'verified' ? 'verified' : 'unverified'}</td>
+            <td>${verifyBadge(j)}</td>
           </tr>`;
-        }).join('') + '</tbody></table>'
+        }).join('') + '</tbody></table>' + verifyNote
       : 'no transfers yet';
 
     const pre = document.getElementById('logs');
