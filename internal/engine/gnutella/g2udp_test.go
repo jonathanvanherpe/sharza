@@ -199,15 +199,15 @@ func TestG2UDPDropsUnframedDatagram(t *testing.T) {
 }
 
 // TestG2UDPDropsUnsupportedFrames covers the frame forms this transceiver
-// refuses: a fragment of a multi-fragment message, a deflated payload, an
-// acknowledgment (count 0), and an unknown critical flag. A framed sentinel
-// after them makes the drops observable.
+// still refuses: a deflated payload, an acknowledgment (count 0), an unknown
+// critical flag, and another tag. Multi-fragment frames are reassembled and
+// are not in this list. A framed sentinel after them makes the drops
+// observable.
 func TestG2UDPDropsUnsupportedFrames(t *testing.T) {
 	srv, got := g2UDPRecorder(t)
 	conn := rawUDP(t, srv.Addr())
 	body, _ := EncodeG2Packet(&G2Packet{Type: "PO"})
 	bad := [][]byte{
-		{'G', 'N', 'D', 0x00, 0, 1, 1, 2}, // fragment 1 of 2
 		{'G', 'N', 'D', 0x01, 0, 1, 1, 1}, // deflated
 		{'G', 'N', 'D', 0x00, 0, 1, 0, 0}, // acknowledgment, count 0
 		{'G', 'N', 'D', 0x04, 0, 1, 1, 1}, // critical flag 0x04 set
@@ -342,5 +342,294 @@ func TestG2UDPStructLiteral(t *testing.T) {
 	defer received.Unlock()
 	if got == nil || got.Type != "X" {
 		t.Fatal("packet not received via struct literal")
+	}
+}
+
+// g2FragmentFrames encodes pkt and splits its body into n GND fragments that
+// share one sequence number. The fragments are returned in part order.
+func g2FragmentFrames(t *testing.T, pkt *G2Packet, seq uint16, n int) [][]byte {
+	t.Helper()
+	body, err := EncodeG2Packet(pkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := (len(body) + n - 1) / n
+	frames := make([][]byte, 0, n)
+	for i := 0; i < n; i++ {
+		lo, hi := i*size, (i+1)*size
+		if hi > len(body) {
+			hi = len(body)
+		}
+		frame := []byte{'G', 'N', 'D', 0x00, 0, 0, byte(i + 1), byte(n)}
+		binary.BigEndian.PutUint16(frame[4:6], seq)
+		frames = append(frames, append(frame, body[lo:hi]...))
+	}
+	return frames
+}
+
+// reassembleAll feeds frames to a fresh reassembler at time at, in the given
+// order, and returns the body of the first message it completes, if any.
+func reassembleAll(t *testing.T, re *g2UDPReassembler, remote string, at time.Time, frames [][]byte) ([]byte, bool) {
+	t.Helper()
+	for _, raw := range frames {
+		f, err := parseG2UDPFrame(raw)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if body, ok := re.add(remote, at, f); ok {
+			return body, true
+		}
+	}
+	return nil, false
+}
+
+// bigG2Packet is large enough that a 3-way split is not trivial.
+func bigG2Packet() *G2Packet {
+	payload := make([]byte, 3000)
+	for i := range payload {
+		payload[i] = byte(i * 7)
+	}
+	return &G2Packet{Type: "PO", Payload: payload}
+}
+
+func TestG2ReassemblyInOrder(t *testing.T) {
+	pkt := bigG2Packet()
+	want, _ := EncodeG2Packet(pkt)
+	re := newG2UDPReassembler()
+	body, ok := reassembleAll(t, re, "a", time.Unix(0, 0), g2FragmentFrames(t, pkt, 42, 3))
+	if !ok {
+		t.Fatal("in-order fragments did not complete")
+	}
+	if !bytesEqual(body, want) {
+		t.Fatalf("reassembled body differs from the encoded packet")
+	}
+	if len(re.pending) != 0 {
+		t.Fatalf("%d partials left after completion", len(re.pending))
+	}
+}
+
+func TestG2ReassemblyOutOfOrder(t *testing.T) {
+	pkt := bigG2Packet()
+	want, _ := EncodeG2Packet(pkt)
+	frames := g2FragmentFrames(t, pkt, 42, 3)
+	re := newG2UDPReassembler()
+	// Part 3, then part 1, then part 2: completion must wait for the last one.
+	body, ok := reassembleAll(t, re, "a", time.Unix(0, 0), [][]byte{frames[2], frames[0], frames[1]})
+	if !ok {
+		t.Fatal("out-of-order fragments did not complete")
+	}
+	if !bytesEqual(body, want) {
+		t.Fatal("out-of-order reassembly produced the wrong bytes")
+	}
+}
+
+func TestG2ReassemblyDuplicateFragment(t *testing.T) {
+	pkt := bigG2Packet()
+	want, _ := EncodeG2Packet(pkt)
+	frames := g2FragmentFrames(t, pkt, 42, 3)
+	re := newG2UDPReassembler()
+	at := time.Unix(0, 0)
+	// Part 1 twice and part 2 twice must not complete the message early, and
+	// a repeat must not double its bytes.
+	if _, ok := reassembleAll(t, re, "a", at, [][]byte{frames[0], frames[0], frames[1], frames[1]}); ok {
+		t.Fatal("duplicate fragments completed a message with part 3 still missing")
+	}
+	body, ok := reassembleAll(t, re, "a", at, [][]byte{frames[2]})
+	if !ok {
+		t.Fatal("message did not complete after the missing part arrived")
+	}
+	if !bytesEqual(body, want) {
+		t.Fatal("duplicate fragment corrupted the reassembled body")
+	}
+}
+
+// TestG2ReassemblyMissingFragmentExpires pins the timeout: parts 1 and 2 arrive,
+// part 3 is late. Before the timeout, part 3 completes the message. At or
+// after it, the partial is gone, so part 3 alone completes nothing.
+func TestG2ReassemblyMissingFragmentExpires(t *testing.T) {
+	pkt := bigG2Packet()
+	want, _ := EncodeG2Packet(pkt)
+	frames := g2FragmentFrames(t, pkt, 42, 3)
+	t0 := time.Unix(1000, 0)
+
+	t.Run("in time", func(t *testing.T) {
+		re := newG2UDPReassembler()
+		reassembleAll(t, re, "a", t0, frames[:2])
+		body, ok := reassembleAll(t, re, "a", t0.Add(re.timeout-time.Nanosecond), frames[2:])
+		if !ok || !bytesEqual(body, want) {
+			t.Fatal("late fragment inside the timeout did not complete the message")
+		}
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		re := newG2UDPReassembler()
+		reassembleAll(t, re, "a", t0, frames[:2])
+		if _, ok := reassembleAll(t, re, "a", t0.Add(re.timeout), frames[2:]); ok {
+			t.Fatal("message completed after its missing fragment timed out")
+		}
+		if len(re.pending) != 1 {
+			t.Fatalf("pending %d, want 1 (only the new partial for part 3)", len(re.pending))
+		}
+	})
+}
+
+// TestG2ReassemblyRejectsBadHeaders covers a fragment count of 0 and a part
+// index of 0 or above the count. The parser refuses them, and so does the
+// stateless single-fragment path that khl.go uses, which also refuses real
+// multi-fragment frames.
+func TestG2ReassemblyRejectsBadHeaders(t *testing.T) {
+	body := []byte{0x08, 'P', 'O'}
+	cases := []struct {
+		name string
+		hdr  []byte
+	}{
+		{"count 0 (acknowledgment)", []byte{'G', 'N', 'D', 0x00, 0, 1, 1, 0}},
+		{"count 0, part 0", []byte{'G', 'N', 'D', 0x00, 0, 1, 0, 0}},
+		{"part 0 of 2", []byte{'G', 'N', 'D', 0x00, 0, 1, 0, 2}},
+		{"part 3 of 2", []byte{'G', 'N', 'D', 0x00, 0, 1, 3, 2}},
+		{"part 255 of 1", []byte{'G', 'N', 'D', 0x00, 0, 1, 255, 1}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dgram := append(append([]byte(nil), c.hdr...), body...)
+			if _, err := parseG2UDPFrame(dgram); err == nil {
+				t.Fatal("parser accepted the header")
+			}
+		})
+	}
+	if _, err := decodeG2UDPFrame(append([]byte{'G', 'N', 'D', 0x00, 0, 1, 1, 2}, body...)); err == nil {
+		t.Fatal("single-fragment path accepted a 2-part frame")
+	}
+}
+
+// TestG2ReassemblyCountMismatch: a fragment whose count disagrees with the
+// message already being joined is dropped. The message can still complete from
+// its consistent fragments.
+func TestG2ReassemblyCountMismatch(t *testing.T) {
+	pkt := bigG2Packet()
+	want, _ := EncodeG2Packet(pkt)
+	frames := g2FragmentFrames(t, pkt, 42, 3)
+	bogus := append([]byte{'G', 'N', 'D', 0x00, 0, 0, 2, 4}, 'x', 'y')
+	binary.BigEndian.PutUint16(bogus[4:6], 42)
+	re := newG2UDPReassembler()
+	at := time.Unix(0, 0)
+	if _, ok := reassembleAll(t, re, "a", at, [][]byte{frames[0], bogus, frames[1]}); ok {
+		t.Fatal("mismatched fragment count completed a message")
+	}
+	body, ok := reassembleAll(t, re, "a", at, [][]byte{frames[2]})
+	if !ok || !bytesEqual(body, want) {
+		t.Fatal("consistent fragments did not complete after a mismatched one")
+	}
+}
+
+// TestG2ReassemblyKeysBySender: two peers that use the same sequence number
+// must not have their fragments joined together.
+func TestG2ReassemblyKeysBySender(t *testing.T) {
+	pkt := bigG2Packet()
+	want, _ := EncodeG2Packet(pkt)
+	frames := g2FragmentFrames(t, pkt, 42, 3)
+	re := newG2UDPReassembler()
+	at := time.Unix(0, 0)
+	if _, ok := reassembleAll(t, re, "a", at, frames[:2]); ok {
+		t.Fatal("unexpected completion")
+	}
+	if _, ok := reassembleAll(t, re, "b", at, frames[2:]); ok {
+		t.Fatal("fragment from a second sender completed the first sender's message")
+	}
+	body, ok := reassembleAll(t, re, "a", at, frames[2:])
+	if !ok || !bytesEqual(body, want) {
+		t.Fatal("first sender's message did not complete")
+	}
+}
+
+// TestG2ReassemblyBounds: the number of held messages and the size of one
+// message are both capped, so the buffer cannot grow without limit.
+func TestG2ReassemblyBounds(t *testing.T) {
+	at := time.Unix(0, 0)
+
+	t.Run("pending count", func(t *testing.T) {
+		re := newG2UDPReassembler()
+		// Start more messages than the cap, each with only part 1 of 2.
+		for seq := 0; seq < re.maxPending+10; seq++ {
+			f, err := parseG2UDPFrame([]byte{'G', 'N', 'D', 0x00, byte(seq >> 8), byte(seq), 1, 2, 0x08, 'P', 'O'})
+			if err != nil {
+				t.Fatal(err)
+			}
+			re.add("a", at, f)
+		}
+		if len(re.pending) > re.maxPending {
+			t.Fatalf("pending %d exceeds cap %d", len(re.pending), re.maxPending)
+		}
+	})
+
+	t.Run("message size", func(t *testing.T) {
+		re := newG2UDPReassembler()
+		chunk := make([]byte, re.maxMessage/2+1)
+		f1 := g2UDPFrame{seq: 1, part: 1, count: 2, body: chunk}
+		f2 := g2UDPFrame{seq: 1, part: 2, count: 2, body: chunk}
+		if _, ok := re.add("a", at, f1); ok {
+			t.Fatal("unexpected completion")
+		}
+		if _, ok := re.add("a", at, f2); ok {
+			t.Fatal("oversized message completed")
+		}
+		if len(re.pending) != 0 {
+			t.Fatal("oversized message left a partial behind")
+		}
+	})
+}
+
+// TestG2UDPReassemblesOutOfOrderFragments is the end-to-end leg: a real packet
+// split into three fragments, sent over UDP out of order with a duplicate, is
+// delivered exactly once with the right payload.
+func TestG2UDPReassemblesOutOfOrderFragments(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	pkt := bigG2Packet()
+	frames := g2FragmentFrames(t, pkt, 77, 3)
+	for _, f := range [][]byte{frames[2], frames[0], frames[0], frames[1]} {
+		if _, err := conn.Write(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case p := <-got:
+		if p.Type != "PO" || !bytesEqual(p.Payload, pkt.Payload) {
+			t.Fatalf("delivered type %q, payload len %d; want PO with %d bytes", p.Type, len(p.Payload), len(pkt.Payload))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reassembled message was not delivered")
+	}
+	select {
+	case p := <-got:
+		t.Fatalf("message delivered twice (%q)", p.Type)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// TestG2UDPDropsBadFragmentHeaders sends a count-0 and an out-of-range part
+// over UDP, then a framed sentinel. Neither bad frame may be delivered.
+func TestG2UDPDropsBadFragmentHeaders(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	body, _ := EncodeG2Packet(&G2Packet{Type: "PO"})
+	for _, hdr := range [][]byte{
+		{'G', 'N', 'D', 0x00, 0, 1, 1, 0}, // count 0
+		{'G', 'N', 'D', 0x00, 0, 2, 3, 2}, // part 3 of 2
+	} {
+		if _, err := conn.Write(append(hdr, body...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Write(encodeG2UDPFrame(9, []byte{0x08, 'P', 'I'})); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case pkt := <-got:
+		if pkt.Type != "PI" {
+			t.Fatalf("delivered %q; a bad fragment header got through", pkt.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sentinel not delivered")
 	}
 }

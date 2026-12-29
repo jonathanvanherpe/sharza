@@ -20,9 +20,12 @@ type G2UDPHandler func(remote net.Addr, pkt *G2Packet)
 // (src/core/udp.c, udp_reliable.h) wraps each G2 message in an 8-byte
 // semi-reliable header: the tag "GND", a flags byte, a big-endian 16-bit
 // sequence number, the 1-based fragment number and the fragment count. A count
-// of zero marks an acknowledgment. This transceiver sends and accepts only the
-// single-fragment, unreliable form, which is what gtk sends for a /PO. Any
-// other form is dropped, and that is recorded in docs/handoff.md as open.
+// of zero marks an acknowledgment. This transceiver sends only the
+// single-fragment, unreliable form, which is what gtk sends for a /PO. It
+// accepts multi-fragment frames and joins them by sequence number and sender,
+// within the bounds in g2UDPReassemblyTimeout and friends. Acknowledgments,
+// deflated payloads and unknown critical flags are still dropped; see
+// docs/handoff.md.
 const (
 	g2UDPTag          = "GND"
 	g2UDPHeaderLen    = 8
@@ -32,6 +35,17 @@ const (
 
 // errG2UDPFrame is returned for a datagram this transceiver does not take.
 var errG2UDPFrame = errors.New("gnutella: unsupported G2 UDP frame")
+
+// Reassembly bounds. A message whose fragments have not all arrived within
+// g2UDPReassemblyTimeout is discarded. At most g2UDPMaxPending messages are
+// held per transceiver, and one message may not exceed g2UDPMaxMessage bytes
+// of reassembled payload. Both bounds keep a hostile or lossy sender from
+// growing the buffer without limit.
+const (
+	g2UDPReassemblyTimeout = 10 * time.Second
+	g2UDPMaxPending        = 64
+	g2UDPMaxMessage        = 64 << 10
+)
 
 // encodeG2UDPFrame wraps one encoded G2 packet as a single-fragment frame.
 func encodeG2UDPFrame(seq uint16, body []byte) []byte {
@@ -43,21 +57,163 @@ func encodeG2UDPFrame(seq uint16, body []byte) []byte {
 	return append(out, body...)
 }
 
-// decodeG2UDPFrame returns the packet bytes of a single-fragment, unreliable
-// frame. Acknowledgments, fragments, deflated payloads and unknown critical
-// flags are refused.
-func decodeG2UDPFrame(b []byte) ([]byte, error) {
+// g2UDPFrame is one parsed GND datagram: a fragment of a message, or a whole
+// message when count is 1. body aliases the datagram buffer.
+type g2UDPFrame struct {
+	seq   uint16
+	part  uint8 // 1-based fragment index, 1..count
+	count uint8 // fragment count, at least 1
+	body  []byte
+}
+
+// parseG2UDPFrame validates the GND header and returns the frame. Acknowledgments
+// (count 0), a part index of 0 or above the count, deflated payloads, unknown
+// critical flags and non-GND datagrams are refused. Multi-fragment frames pass;
+// reassembly decides whether they complete.
+func parseG2UDPFrame(b []byte) (g2UDPFrame, error) {
 	if len(b) < g2UDPHeaderLen || string(b[:3]) != g2UDPTag {
-		return nil, errG2UDPFrame
+		return g2UDPFrame{}, errG2UDPFrame
 	}
-	flags, part, count := b[3], b[6], b[7]
+	flags := b[3]
 	if flags&g2UDPCriticalMask != 0 || flags&g2UDPFlagDeflated != 0 {
+		return g2UDPFrame{}, errG2UDPFrame
+	}
+	f := g2UDPFrame{
+		seq:   binary.BigEndian.Uint16(b[4:6]),
+		part:  b[6],
+		count: b[7],
+		body:  b[g2UDPHeaderLen:],
+	}
+	if f.count == 0 || f.part == 0 || f.part > f.count {
+		return g2UDPFrame{}, errG2UDPFrame
+	}
+	return f, nil
+}
+
+// decodeG2UDPFrame returns the packet bytes of a single-fragment, unreliable
+// frame. It is the stateless path used by khl.go, which cannot reassemble.
+// Fragments are refused here; the receive loop reassembles them instead.
+func decodeG2UDPFrame(b []byte) ([]byte, error) {
+	f, err := parseG2UDPFrame(b)
+	if err != nil {
+		return nil, err
+	}
+	if f.count != 1 {
 		return nil, errG2UDPFrame
 	}
-	if count != 1 || part != 1 {
-		return nil, errG2UDPFrame
+	return f.body, nil
+}
+
+// g2UDPKey identifies one message being reassembled. The sender is part of
+// the key so two peers that pick the same sequence number do not mix.
+type g2UDPKey struct {
+	remote string
+	seq    uint16
+}
+
+// g2UDPPartial holds the fragments received so far for one message.
+type g2UDPPartial struct {
+	count   uint8
+	parts   [][]byte // index part-1; nil means not yet received
+	have    int
+	size    int
+	started time.Time
+}
+
+// g2UDPReassembler joins multi-fragment GND frames. It is not safe for
+// concurrent use; the receive loop owns it.
+type g2UDPReassembler struct {
+	timeout    time.Duration
+	maxPending int
+	maxMessage int
+	pending    map[g2UDPKey]*g2UDPPartial
+}
+
+func newG2UDPReassembler() *g2UDPReassembler {
+	return &g2UDPReassembler{
+		timeout:    g2UDPReassemblyTimeout,
+		maxPending: g2UDPMaxPending,
+		maxMessage: g2UDPMaxMessage,
+		pending:    make(map[g2UDPKey]*g2UDPPartial),
 	}
-	return b[g2UDPHeaderLen:], nil
+}
+
+// add takes one validated frame received at now from remote. It returns the
+// complete message body and true when this fragment finished a message. A
+// single-fragment frame returns at once. Duplicates, fragments that disagree
+// with the fragment count of their message, and messages over the size bound
+// are dropped without completing anything.
+func (r *g2UDPReassembler) add(remote string, now time.Time, f g2UDPFrame) ([]byte, bool) {
+	if f.count == 1 {
+		return f.body, true
+	}
+	r.expire(now)
+
+	key := g2UDPKey{remote: remote, seq: f.seq}
+	p := r.pending[key]
+	if p == nil {
+		if len(r.pending) >= r.maxPending {
+			r.evictOldest()
+		}
+		p = &g2UDPPartial{
+			count:   f.count,
+			parts:   make([][]byte, f.count),
+			started: now,
+		}
+		r.pending[key] = p
+	} else if p.count != f.count {
+		return nil, false
+	}
+
+	idx := int(f.part) - 1
+	if p.parts[idx] != nil {
+		return nil, false
+	}
+	if p.size+len(f.body) > r.maxMessage {
+		delete(r.pending, key)
+		return nil, false
+	}
+	// The datagram buffer is reused by the caller, so copy the payload.
+	cp := make([]byte, len(f.body))
+	copy(cp, f.body)
+	p.parts[idx] = cp
+	p.have++
+	p.size += len(cp)
+	if p.have < int(p.count) {
+		return nil, false
+	}
+
+	delete(r.pending, key)
+	out := make([]byte, 0, p.size)
+	for _, part := range p.parts {
+		out = append(out, part...)
+	}
+	return out, true
+}
+
+// expire discards messages whose first fragment arrived at least timeout ago.
+func (r *g2UDPReassembler) expire(now time.Time) {
+	for k, p := range r.pending {
+		if now.Sub(p.started) >= r.timeout {
+			delete(r.pending, k)
+		}
+	}
+}
+
+// evictOldest makes room for a new message by dropping the one that started
+// earliest.
+func (r *g2UDPReassembler) evictOldest() {
+	var oldest g2UDPKey
+	var oldestAt time.Time
+	first := true
+	for k, p := range r.pending {
+		if first || p.started.Before(oldestAt) {
+			oldest, oldestAt, first = k, p.started, false
+		}
+	}
+	if !first {
+		delete(r.pending, oldest)
+	}
 }
 
 // G2UDP is a stdlib-only UDP transceiver for Gnutella2 packets. It binds
@@ -337,6 +493,7 @@ func (u *G2UDP) Run(ctxs ...context.Context) error {
 	u.mu.Unlock()
 
 	buf := make([]byte, 65535)
+	re := newG2UDPReassembler()
 	for {
 		if cctx.Err() != nil {
 			return nil
@@ -356,10 +513,14 @@ func (u *G2UDP) Run(ctxs ...context.Context) error {
 			}
 			return err
 		}
-		// Unframed, fragmented, acknowledgment-only and malformed datagrams
-		// are all dropped here.
-		body, err := decodeG2UDPFrame(buf[:n])
+		// Unframed, acknowledgment-only, deflated and malformed datagrams are
+		// dropped here. Fragments are joined before the packet is decoded.
+		f, err := parseG2UDPFrame(buf[:n])
 		if err != nil {
+			continue
+		}
+		body, ok := re.add(remote.String(), time.Now(), f)
+		if !ok {
 			continue
 		}
 		pkt, err := DecodeG2Packet(body)
