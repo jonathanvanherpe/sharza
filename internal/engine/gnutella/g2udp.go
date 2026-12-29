@@ -23,13 +23,16 @@ type G2UDPHandler func(remote net.Addr, pkt *G2Packet)
 // of zero marks an acknowledgment. This transceiver sends only the
 // single-fragment, unreliable form, which is what gtk sends for a /PO. It
 // accepts multi-fragment frames and joins them by sequence number and sender,
-// within the bounds in g2UDPReassemblyTimeout and friends. Acknowledgments,
-// deflated payloads and unknown critical flags are still dropped; see
-// docs/handoff.md.
+// within the bounds in g2UDPReassemblyTimeout and friends. A frame with the
+// ACKME flag (0x02) is acknowledged on receipt, before reassembly, as gtk does
+// (rx_ut.c: ut_acknowledge_fragment runs before ut_handle_fragment). Incoming
+// acknowledgments, deflated payloads and unknown critical flags are still
+// dropped; see docs/handoff.md.
 const (
 	g2UDPTag          = "GND"
 	g2UDPHeaderLen    = 8
 	g2UDPFlagDeflated = 0x01
+	g2UDPFlagAckMe    = 0x02
 	g2UDPCriticalMask = 0x0c
 )
 
@@ -47,23 +50,39 @@ const (
 	g2UDPMaxMessage        = 64 << 10
 )
 
+// g2UDPHeader returns the 8-byte GND header: tag, flags, big-endian sequence
+// number, 1-based fragment number and fragment count.
+func g2UDPHeader(flags uint8, seq uint16, part, count uint8) []byte {
+	h := make([]byte, g2UDPHeaderLen)
+	copy(h, g2UDPTag)
+	h[3] = flags
+	binary.BigEndian.PutUint16(h[4:6], seq)
+	h[6] = part
+	h[7] = count
+	return h
+}
+
 // encodeG2UDPFrame wraps one encoded G2 packet as a single-fragment frame.
 func encodeG2UDPFrame(seq uint16, body []byte) []byte {
-	out := make([]byte, g2UDPHeaderLen, g2UDPHeaderLen+len(body))
-	copy(out, g2UDPTag)
-	binary.BigEndian.PutUint16(out[4:6], seq)
-	out[6] = 1 // fragment number, 1-based
-	out[7] = 1 // fragment count
-	return append(out, body...)
+	return append(g2UDPHeader(0, seq, 1, 1), body...)
+}
+
+// encodeG2UDPAck builds the acknowledgment for a reliable frame, as gtk's
+// ut_send_ack does for a plain fragment ACK: flags 0, the acknowledged
+// sequence number, the acknowledged wire part echoed back, and count 0.
+func encodeG2UDPAck(f g2UDPFrame) []byte {
+	return g2UDPHeader(0, f.seq, f.part, 0)
 }
 
 // g2UDPFrame is one parsed GND datagram: a fragment of a message, or a whole
-// message when count is 1. body aliases the datagram buffer.
+// message when count is 1. body aliases the datagram buffer. reliable is set
+// when the sender asked for an acknowledgment (ACKME).
 type g2UDPFrame struct {
-	seq   uint16
-	part  uint8 // 1-based fragment index, 1..count
-	count uint8 // fragment count, at least 1
-	body  []byte
+	seq      uint16
+	part     uint8 // 1-based fragment index, 1..count
+	count    uint8 // fragment count, at least 1
+	reliable bool
+	body     []byte
 }
 
 // parseG2UDPFrame validates the GND header and returns the frame. Acknowledgments
@@ -79,10 +98,11 @@ func parseG2UDPFrame(b []byte) (g2UDPFrame, error) {
 		return g2UDPFrame{}, errG2UDPFrame
 	}
 	f := g2UDPFrame{
-		seq:   binary.BigEndian.Uint16(b[4:6]),
-		part:  b[6],
-		count: b[7],
-		body:  b[g2UDPHeaderLen:],
+		seq:      binary.BigEndian.Uint16(b[4:6]),
+		part:     b[6],
+		count:    b[7],
+		reliable: flags&g2UDPFlagAckMe != 0,
+		body:     b[g2UDPHeaderLen:],
 	}
 	if f.count == 0 || f.part == 0 || f.part > f.count {
 		return g2UDPFrame{}, errG2UDPFrame
@@ -519,6 +539,13 @@ func (u *G2UDP) Run(ctxs ...context.Context) error {
 		f, err := parseG2UDPFrame(buf[:n])
 		if err != nil {
 			continue
+		}
+		// A reliable frame is acknowledged on receipt, duplicates included,
+		// before it is reassembled or decoded. The ACK is sent from this
+		// socket, so the sender sees it from the address it sent to. A failed
+		// ACK write is not fatal: the sender retransmits.
+		if f.reliable {
+			_, _ = conn.WriteToUDP(encodeG2UDPAck(f), remote)
 		}
 		body, ok := re.add(remote.String(), time.Now(), f)
 		if !ok {
