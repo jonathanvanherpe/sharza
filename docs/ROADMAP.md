@@ -85,8 +85,12 @@ g2.doxu.org specification read alongside Shareaza's implementation.
      callback. Running it found two mismatches, both fixed: the PUSH carried a
      zero servent GUID, and the GIV line was not read before the GET. Details
      in `docs/handoff.md`.
-  4. **Query forwarding and horizon routing** beyond the direct link. Only the
-     direct-peer path is proven.
+  4. **Query forwarding and horizon routing** beyond the direct link. Forwarding
+     with TTL and hops, the TTL-1 horizon, the TTL-0 drop, the QUERYHIT reverse
+     path, and PUSH routed along the servent's QUERYHIT route are implemented and
+     covered by scripted multi-peer tests over real TCP (`forward_test.go`). The
+     bullet stays open: it has no gtk-gnutella multi-hop oracle run yet. Details
+     and follow-ups are in `docs/handoff.md`.
   5. **Gnutella2 beyond the KHL and bootstrap work:** the G2 tree codec, UDP
      transceiver, hub topology and query hash tables exist in code but have no
      oracle evidence. gtk-gnutella's G2 mode is the oracle to use.

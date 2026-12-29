@@ -276,9 +276,11 @@ func (p *peer) readLoop(ctx context.Context, r io.Reader) error {
 	}
 }
 
-// handle processes one message. Routing and file transfer are out of
-// scope for this item, so Query, QueryHit and Push are acknowledged in
-// the log and ignored.
+// handle processes one message. Query, QueryHit and Push are routed by
+// the forwarding table (see routing.go): a QUERY is answered and relayed,
+// a QUERYHIT follows the reverse path of the query it answers, and a PUSH
+// follows the route its servent's hit made, otherwise it is delivered to
+// OnPush.
 func (p *peer) handle(hdr Header, payload []byte) error {
 	switch hdr.Type {
 	case MsgPing:
@@ -292,20 +294,7 @@ func (p *peer) handle(hdr Header, payload []byte) error {
 	case MsgQueryHit:
 		return p.handleQueryHit(hdr, payload)
 	case MsgPush:
-		if push, err := DecodePush(payload); err != nil {
-			p.logf("bad push from %s: %v", p.conn.RemoteAddr(), err)
-			return nil
-		} else {
-			p.logf("push from %s: servent=%x file=%d ip=%d.%d.%d.%d port=%d",
-				p.conn.RemoteAddr(), push.ServentID, push.FileIndex,
-				push.IP[0], push.IP[1], push.IP[2], push.IP[3], push.Port)
-			if p.opts.OnPush != nil {
-				p.opts.OnPush(p.conn.RemoteAddr(), push)
-			} else {
-				p.logf("OnPush is nil, dropping push")
-			}
-		}
-		return nil
+		return p.handlePush(hdr, payload)
 	default:
 		p.logf("ignoring unknown payload type 0x%02x from %s", hdr.Type, p.conn.RemoteAddr())
 		return nil
@@ -508,6 +497,73 @@ func (p *peer) handleQuery(hdr Header, payload []byte) error {
 	return nil
 }
 
+// handlePush routes a PUSH along the path its servent's QUERYHIT took. A
+// PUSH names the servent that owns the file, by GUID, and the servent
+// answered through whichever peer delivered its hit. So when this engine
+// has a live route for that GUID, the PUSH is forwarded to that peer with
+// TTL decremented and hops incremented, and is not delivered locally.
+// With no route, the PUSH is ours: it goes to OnPush, as before.
+//
+// Forwarding is refused back to the peer the PUSH came from, which would
+// be a loop, and a PUSH whose TTL cannot take another hop is dropped. A
+// descriptor ID already seen is dropped, so a PUSH that comes back around
+// a cycle is not forwarded twice.
+func (p *peer) handlePush(hdr Header, payload []byte) error {
+	push, err := DecodePush(payload)
+	if err != nil {
+		p.logf("bad push from %s: %v", p.conn.RemoteAddr(), err)
+		return nil
+	}
+	p.logf("push from %s: servent=%x file=%d ip=%d.%d.%d.%d port=%d",
+		p.conn.RemoteAddr(), push.ServentID, push.FileIndex,
+		push.IP[0], push.IP[1], push.IP[2], push.IP[3], push.Port)
+
+	if p.opts.routing != nil {
+		if target, ok := p.opts.routing.getServent(push.ServentID); ok {
+			return p.forwardPush(hdr, payload, target)
+		}
+	}
+	if p.opts.OnPush != nil {
+		p.opts.OnPush(p.conn.RemoteAddr(), push)
+	} else {
+		p.logf("OnPush is nil, dropping push")
+	}
+	return nil
+}
+
+// forwardPush sends a routed PUSH on to target, the peer the servent's
+// QUERYHIT came through.
+func (p *peer) forwardPush(hdr Header, payload []byte, target *peerConn) error {
+	if target == p.pc {
+		p.logf("dropping push from %s: its servent route points back at the sender", p.conn.RemoteAddr())
+		return nil
+	}
+	fwdTTL, ok := forwardTTL(hdr.TTL)
+	if !ok {
+		p.logf("dropping push from %s: TTL %d cannot take another hop", p.conn.RemoteAddr(), hdr.TTL)
+		return nil
+	}
+	if p.opts.routing.markSeen(hdr.ID) {
+		p.logf("dropping duplicate push from %s: id=%x", p.conn.RemoteAddr(), hdr.ID)
+		return nil
+	}
+	fwdHdr := Header{
+		ID:     hdr.ID,
+		Type:   MsgPush,
+		TTL:    fwdTTL,
+		Hops:   forwardHops(hdr.Hops),
+		Length: uint32(len(payload)),
+	}
+	fwdBuf := fwdHdr.AppendTo(nil)
+	fwdBuf = append(fwdBuf, payload...)
+	p.logf("forwarding push to servent route: id=%x ttl=%d->%d hops=%d->%d",
+		hdr.ID, hdr.TTL, fwdHdr.TTL, hdr.Hops, fwdHdr.Hops)
+	// A failed write is the target's problem, not the sender's: the
+	// sender's connection stays up, as it does for forwarded QUERYs.
+	_ = target.write(fwdBuf)
+	return nil
+}
+
 // handleQueryHit delivers an inbound QUERYHIT to the pending search whose
 // descriptor ID it echoes, then surfaces it to the Options.OnQueryHit
 // callback. Delivery is by ID because that is all a QUERYHIT carries: a
@@ -519,9 +575,13 @@ func (p *peer) handleQueryHit(hdr Header, payload []byte) error {
 		p.logf("bad queryhit from %s: %v", p.conn.RemoteAddr(), err)
 		return nil
 	}
-	// If this hit answers a query we forwarded, route it back along the
-	// reverse path instead of delivering it locally.
 	if p.opts.routing != nil {
+		// Learn the route to the answering servent before anything else,
+		// so a PUSH for it can follow this hit back out, whether the hit
+		// is relayed or delivered here.
+		p.opts.routing.setServent(qh.ServentID, p.pc)
+		// If this hit answers a query we forwarded, route it back along the
+		// reverse path instead of delivering it locally.
 		if upstream, ok := p.opts.routing.getReverse(hdr.ID); ok {
 			if fwdTTL, ok2 := forwardTTL(hdr.TTL); ok2 {
 				fwdHdr := Header{
