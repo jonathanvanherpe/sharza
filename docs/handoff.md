@@ -50,6 +50,43 @@ Scripted tests, each mutation-checked:
 Gnutella 1 is unchanged: the search, browse, push and forward oracles all still
 report `--- PASS` on the same tree.
 
+### Gnutella2 UDP reassembly: multi-fragment frames are joined (2026-12-29)
+
+`g2udp.go` now joins multi-fragment GND frames instead of dropping them. The
+receive loop calls `parseG2UDPFrame`, which validates the header, and then a
+per-transceiver `g2UDPReassembler`, which joins fragments by sender and
+sequence number. Single-fragment frames bypass the reassembler and are
+unchanged.
+
+Deviation from the brief: the brief asked for `decodeG2UDPFrame` itself to
+reassemble. It cannot, because reassembly needs state across datagrams and
+that function is stateless. `khl.go` keeps calling `decodeG2UDPFrame`, which
+still refuses fragments, so the KHL path is unchanged.
+
+Bounds: a message is discarded 10 s after its first fragment
+(`g2UDPReassemblyTimeout`), at most 64 messages are held (the oldest is
+evicted), and one message may not exceed 64 KiB of payload. Duplicates are
+ignored, and a fragment whose count disagrees with its message is dropped.
+A count of 0, or a part of 0 or above the count, is refused. Known limit: a
+late duplicate of a fragment, after its message has completed, starts a new
+partial. That partial then expires, and it is bounded by the same caps.
+
+Tests: `TestG2ReassemblyInOrder`, `TestG2ReassemblyOutOfOrder`,
+`TestG2ReassemblyDuplicateFragment`, `TestG2ReassemblyMissingFragmentExpires`
+(inside and past the timeout), `TestG2ReassemblyRejectsBadHeaders`,
+`TestG2ReassemblyCountMismatch`, `TestG2ReassemblyKeysBySender`,
+`TestG2ReassemblyBounds`, `TestG2UDPReassemblesOutOfOrderFragments` (real UDP,
+out of order with a duplicate, delivered once), and `TestG2UDPDropsBadFragmentHeaders`.
+Mutation: disabling reassembly (returning "not complete" for count > 1) turns
+seven of them red, and the file was restored afterwards.
+
+**Oracle status.** `TestGTK_Gnutella2Oracle` was **not run against gtk-gnutella**
+because `gtk-gnutella` is not installed on this host and `GTK_GNUTELLA_BIN` is
+unset. It SKIPs. Any PASS is therefore regression evidence only. The oracle
+cannot reach a fragmented gtk datagram anyway: gtk drops Q2 over UDP and never
+answers KHLR (see the open question below). **P1 bullet 5 is not ticked.**
+`docs/ROADMAP.md` was not touched.
+
 ### Gnutella2 oracle: what the PI/PO leg does not cover (open)
 
 This is the brief's named legs, each checked against gtk-gnutella 1.3.2-31's
@@ -69,9 +106,14 @@ source and left open, not faked:
   ACKME flag (0x02) is delivered, but no ACK is sent, so gtk would retransmit it.
   gtk's `/PO` is unreliable, so the oracle does not hit this. The ACK path is a
   separate item.
-- **Multi-fragment and deflated frames are dropped.** Reassembly and inflation
-  of G2 UDP are not built. gtk fragments large packets, so a big KHLA or hit
-  from gtk would be silently lost until reassembly lands.
+- **Deflated frames are dropped; multi-fragment reassembly is now built**
+  (see "Gnutella2 UDP reassembly" above). Inflation of deflated G2 UDP payloads
+  is still not built, so a deflated KHLA or hit from gtk is still dropped. Acknowledgments
+  (ACKME) are still not sent.
+- **`khl.go` is still single-fragment only.** `fetchKHLHosts` calls the
+  stateless `decodeG2UDPFrame`, which refuses fragments. A KHLA that gtk
+  fragments would still be lost on that path. Moving it onto the reassembler
+  is a separate change and was out of scope for this item.
 - **`ukhl:` and live G2 population checks**, and the default `gnutella_caches`,
   stay out of scope, as before.
 - **P1 bullet 5 is not ticked.** `docs/ROADMAP.md` was not touched. The
