@@ -1260,3 +1260,27 @@ Decisions and open points:
   `TestTorrentSurvivesRestart`), and any RPC, store or web UI change.
 - The tree also holds uncommitted edits under `internal/engine/gnutella/` that
   this item did not make. They were left alone.
+
+### BitTorrent download oracle: env-free, runs by default (2026-12-29)
+
+`TestTransmissionOracle` (`oracle_transmission_test.go`) now defaults to
+`/usr/bin/transmission-daemon`, the same binary as the upload oracle. `TRANSMISSION_BIN`
+still overrides it. The SKIP for a missing or non-executable binary is kept, and the
+assertions are unchanged. It reports `--- PASS` in about 10 s with no env set, also
+under `-race -count=2`. Sharza leeches from a loopback Transmission seeder with DHT,
+LPD and PEX off.
+
+Mutation check: the seed file was overwritten with different bytes after
+`transmission-create` hashed the original. The leecher stayed at `bytes=0/27` and the
+test failed at its 120 s deadline (`leecher did not complete: context deadline
+exceeded`). The mutation was reverted and the file matches the pre-mutation copy.
+No production code changed.
+
+Open questions (out of scope for this slice):
+- **Download and upload both have oracle evidence now.** The P3 exit-gate box and
+  bullets are still unticked in `ROADMAP.md`. Ticking them is the maintainer's call.
+- Per-job and global rate limits, magnet and `.torrent` handling, save/resume and
+  recheck, and any RPC, store or web UI change are not covered here.
+- P1 bullets 4 (query forwarding oracle) and 5 (G2 oracle) are still open in the
+  roadmap while P1's exit gate appears met. Raise with the maintainer separately.
+- The uncommitted `internal/engine/gnutella/` edits noted above were left alone.
