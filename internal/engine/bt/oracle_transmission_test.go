@@ -27,14 +27,18 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
+// transmissionOracleDefaultDaemon is the host Transmission 4.x daemon. The same
+// path is used by TestTransmissionUploadOracle. TRANSMISSION_BIN overrides it.
+const transmissionOracleDefaultDaemon = "/usr/bin/transmission-daemon"
+
 func TestTransmissionOracle(t *testing.T) {
 	bin := os.Getenv("TRANSMISSION_BIN")
 	if bin == "" {
-		t.Skip("TRANSMISSION_BIN is not set; skipping transmission oracle test (a skip is not a pass)")
+		bin = transmissionOracleDefaultDaemon
 	}
 	info, err := os.Stat(bin)
 	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-		t.Skipf("TRANSMISSION_BIN=%q is not an executable file; skipping transmission oracle test", bin)
+		t.Skipf("%s is not an executable file; skipping transmission oracle test (a skip is not a pass)", bin)
 	}
 
 	transmissionCreate := filepath.Join(filepath.Dir(bin), "transmission-create")
