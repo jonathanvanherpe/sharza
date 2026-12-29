@@ -5,12 +5,15 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/jonathanvanherpe/sharza/internal/logring"
 	"github.com/jonathanvanherpe/sharza/internal/rpc"
 	"github.com/jonathanvanherpe/sharza/internal/store"
@@ -181,6 +184,102 @@ func TestJobsEndpointListsStoreJobs(t *testing.T) {
 	jobs := d.get(t, "/api/jobs", http.StatusOK).([]any)
 	if len(jobs) != 1 {
 		t.Fatalf("jobs = %v, want one entry", jobs)
+	}
+}
+
+// The verification decision must reach the browser. The web layer used to
+// decode the RPC list into store.Job, which dropped the field, so every job
+// looked unverified. A Gnutella-only job with a stored Verified flag must still
+// read unverified, and a magnet job verified.
+func TestJobsEndpointCarriesVerification(t *testing.T) {
+	d := newTestDaemon(t)
+
+	for _, j := range []store.Job{
+		{ID: "gnu", Name: "gnutella-only.bin", State: store.StateQueued,
+			URIs: []string{"gnutella://cid:0123456789abcdef"}, Verified: true},
+		{ID: "bt", Name: "ubuntu.iso", State: store.StateQueued,
+			URIs: []string{"magnet:?xt=urn:btih:deadbeef"}, Verified: true},
+	} {
+		if err := d.st.AddJob(j); err != nil {
+			t.Fatalf("AddJob %s: %v", j.ID, err)
+		}
+	}
+
+	var jobs []map[string]any
+	raw, err := json.Marshal(d.get(t, "/api/jobs", http.StatusOK))
+	if err != nil {
+		t.Fatalf("re-marshal: %v", err)
+	}
+	if err := json.Unmarshal(raw, &jobs); err != nil {
+		t.Fatalf("decode jobs: %v", err)
+	}
+	got := map[string]any{}
+	for _, j := range jobs {
+		got[j["id"].(string)] = j["verification"]
+	}
+	if got["gnu"] != supervisor.VerificationUnverified {
+		t.Errorf("gnutella verification = %v, want %q", got["gnu"], supervisor.VerificationUnverified)
+	}
+	if got["bt"] != supervisor.VerificationVerified {
+		t.Errorf("bittorrent verification = %v, want %q", got["bt"], supervisor.VerificationVerified)
+	}
+}
+
+// The live Transfers panel is fed by the websocket snapshot, not /api/jobs, so
+// the snapshot must carry the same verification field.
+func TestEventsSnapshotCarriesVerification(t *testing.T) {
+	d := newTestDaemon(t)
+
+	if err := d.st.AddJob(store.Job{ID: "gnu", Name: "g", State: store.StateQueued,
+		URIs: []string{"gnutella://cid:0123456789abcdef"}}); err != nil {
+		t.Fatalf("AddJob: %v", err)
+	}
+
+	u := "ws" + strings.TrimPrefix(d.ts.URL, "http") + "/api/events"
+	conn, _, err := websocket.DefaultDialer.Dial(u, nil)
+	if err != nil {
+		t.Fatalf("dial events: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	var snap struct {
+		Type string           `json:"type"`
+		Jobs []map[string]any `json:"jobs"`
+	}
+	if err := conn.ReadJSON(&snap); err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	if snap.Type != "snapshot" || len(snap.Jobs) != 1 {
+		t.Fatalf("snapshot = %+v, want one job", snap)
+	}
+	if v := snap.Jobs[0]["verification"]; v != supervisor.VerificationUnverified {
+		t.Errorf("snapshot verification = %v, want %q", v, supervisor.VerificationUnverified)
+	}
+}
+
+// The served Transfers panel must carry the unverified badge and the one-line
+// explanation. A string check, because the UI has no JS test harness.
+func TestShellShowsUnverifiedBadgeAndExplanation(t *testing.T) {
+	d := newTestDaemon(t)
+
+	r, err := http.Get(d.ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatalf("read /: %v", err)
+	}
+	page := string(raw)
+	for _, want := range []string{
+		`badge unverified`,
+		`not trusted as verified`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("index page missing %q", want)
+		}
 	}
 }
 
