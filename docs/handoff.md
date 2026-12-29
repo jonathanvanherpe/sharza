@@ -6,6 +6,24 @@ blocker.
 
 ## Resolved in this cycle
 
+### BitTorrent: Transmission oracle passes, download direction (2026-12-29)
+
+`TestTransmissionOracle` (`oracle_transmission_test.go`) ran against
+`/usr/bin/transmission-daemon` and reports `--- PASS` (not SKIP), 10 s, also
+under `-race` with `-count=2`. A Transmission seeder on loopback serves a
+single-file torrent; the Sharza `bt` client downloads it, `VerifyData` passes
+and the bytes match. The test was not changed.
+
+Mutation check: the seeder was made to serve corrupt bytes after it had
+announced the data (infohash unchanged). The leecher stayed at `bytes=0/27`
+and the test went red after the 120 s deadline. The mutation was reverted and
+the file is clean against HEAD.
+
+Two things the evidence does not show. Piece hashing is done inside
+`anacrolix/torrent`, so there is no hash check in `transfer.go` (the file does
+not exist) to break. The oracle also covers only Sharza downloading from
+Transmission, not uploading to it. See Open questions.
+
 ### Gnutella query forwarding: gtk-gnutella multi-hop oracle runs and passes (2026-12-29)
 
 `TestGTK_GnutellaForwardOracle` (`oracle_gtkgnutella_forward_test.go`) runs a
@@ -436,6 +454,27 @@ Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
 They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
+
+### BitTorrent oracle: upload direction and the mutation target
+
+- **Upload direction has no oracle.** `TestTransmissionOracle` only makes
+  Sharza a leecher. Sharza seeding to Transmission (Transmission as leecher)
+  is untested. P3's exit gate says "a differential exchange", which a
+  one-direction download may or may not satisfy. Maintainer decision on
+  whether to add the reverse direction before ticking the bullet.
+- **The brief's mutation target does not exist.** `transfer.go` is not in the
+  package. Hash verification lives in `anacrolix/torrent`, and our layer only
+  tracks verified pieces in `swarmadapter.go` (`Complete`). The oracle uses
+  `New`/`AddTorrent` directly and never touches `swarmadapter.go`, so a
+  mutation there would not turn it red. The mutation that was run corrupts
+  the seeder's data. A bad-hash acceptance check would need a hook in the
+  library, which is outside `internal/engine/bt`.
+- **Restart with no re-download is only partly evidenced.**
+  `TestTorrentSurvivesRestart` shows a restored torrent is complete and
+  verifies from disk. It does not assert that zero bytes were fetched from a
+  peer after restart. The oracle runs only one fresh download. The exit gate's
+  "no re-download" needs a byte-counter assertion, which is a test change for
+  a follow-up.
 
 ### Gnutella push: what the oracle does not cover
 
