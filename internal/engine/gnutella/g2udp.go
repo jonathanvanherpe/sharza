@@ -3,10 +3,13 @@
 package gnutella
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -25,9 +28,12 @@ type G2UDPHandler func(remote net.Addr, pkt *G2Packet)
 // accepts multi-fragment frames and joins them by sequence number and sender,
 // within the bounds in g2UDPReassemblyTimeout and friends. A frame with the
 // ACKME flag (0x02) is acknowledged on receipt, before reassembly, as gtk does
-// (rx_ut.c: ut_acknowledge_fragment runs before ut_handle_fragment). Incoming
-// acknowledgments, deflated payloads and unknown critical flags are still
-// dropped; see docs/handoff.md.
+// (rx_ut.c: ut_acknowledge_fragment runs before ut_handle_fragment). A frame
+// with the deflate flag (0x01) carries a zlib stream: the flag is read on part
+// 1, whose payload must open with a valid zlib header, and the whole joined
+// body is inflated once it is complete, bounded to g2UDPMaxMessage. Inflate
+// failure drops the message. Incoming acknowledgments and unknown critical
+// flags are still dropped; see docs/handoff.md.
 const (
 	g2UDPTag          = "GND"
 	g2UDPHeaderLen    = 8
@@ -76,25 +82,64 @@ func encodeG2UDPAck(f g2UDPFrame) []byte {
 
 // g2UDPFrame is one parsed GND datagram: a fragment of a message, or a whole
 // message when count is 1. body aliases the datagram buffer. reliable is set
-// when the sender asked for an acknowledgment (ACKME).
+// when the sender asked for an acknowledgment (ACKME). deflated is set when
+// the sender marked the message as zlib-compressed; the reassembler acts on it
+// only from part 1.
 type g2UDPFrame struct {
 	seq      uint16
 	part     uint8 // 1-based fragment index, 1..count
 	count    uint8 // fragment count, at least 1
 	reliable bool
+	deflated bool
 	body     []byte
 }
 
+// g2UDPZlibHeaderOK reports whether b opens with a valid zlib header (RFC 1950):
+// compression method 8 (deflate), a window no larger than 32 KiB, no preset
+// dictionary, and a 16-bit check value that is a multiple of 31. The usual
+// header for a 32 KiB window is 0x78 0x9c, and this also accepts the other
+// valid check bytes.
+func g2UDPZlibHeaderOK(b []byte) bool {
+	if len(b) < 2 {
+		return false
+	}
+	cmf, flg := b[0], b[1]
+	if cmf&0x0f != 8 || cmf>>4 > 7 || flg&0x20 != 0 {
+		return false
+	}
+	return (uint16(cmf)<<8|uint16(flg))%31 == 0
+}
+
+// g2UDPInflate inflates a zlib stream. The output is bounded to g2UDPMaxMessage
+// bytes: a stream that inflates past the bound, is truncated, or has a corrupt
+// body is refused, so a small datagram cannot expand into unbounded memory.
+func g2UDPInflate(b []byte) ([]byte, error) {
+	zr, err := zlib.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, g2UDPMaxMessage+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > g2UDPMaxMessage {
+		return nil, errG2UDPFrame
+	}
+	return out, nil
+}
+
 // parseG2UDPFrame validates the GND header and returns the frame. Acknowledgments
-// (count 0), a part index of 0 or above the count, deflated payloads, unknown
-// critical flags and non-GND datagrams are refused. Multi-fragment frames pass;
-// reassembly decides whether they complete.
+// (count 0), a part index of 0 or above the count, unknown critical flags and
+// non-GND datagrams are refused. A deflated part 1 must be at least 2 bytes and
+// open with a valid zlib header. Multi-fragment frames pass; reassembly decides
+// whether they complete.
 func parseG2UDPFrame(b []byte) (g2UDPFrame, error) {
 	if len(b) < g2UDPHeaderLen || string(b[:3]) != g2UDPTag {
 		return g2UDPFrame{}, errG2UDPFrame
 	}
 	flags := b[3]
-	if flags&g2UDPCriticalMask != 0 || flags&g2UDPFlagDeflated != 0 {
+	if flags&g2UDPCriticalMask != 0 {
 		return g2UDPFrame{}, errG2UDPFrame
 	}
 	f := g2UDPFrame{
@@ -102,18 +147,24 @@ func parseG2UDPFrame(b []byte) (g2UDPFrame, error) {
 		part:     b[6],
 		count:    b[7],
 		reliable: flags&g2UDPFlagAckMe != 0,
+		deflated: flags&g2UDPFlagDeflated != 0,
 		body:     b[g2UDPHeaderLen:],
 	}
 	if f.count == 0 || f.part == 0 || f.part > f.count {
 		return g2UDPFrame{}, errG2UDPFrame
 	}
+	// gtk-gnutella checks the zlib header on the first fragment only (core/udp.c).
+	if f.deflated && f.part == 1 && !g2UDPZlibHeaderOK(f.body) {
+		return g2UDPFrame{}, errG2UDPFrame
+	}
 	return f, nil
 }
 
-// decodeG2UDPFrame returns the packet bytes of a single-fragment, unreliable
-// frame. It is the stateless path: it cannot reassemble, so it refuses
-// fragments. Callers that receive a stream of datagrams (the transceiver's
-// receive loop and the KHL fetch) use parseG2UDPFrame with a reassembler.
+// decodeG2UDPFrame returns the packet bytes of a single-fragment frame, inflated
+// when the deflate flag is set. It is the stateless path: it cannot reassemble,
+// so it refuses fragments. Callers that receive a stream of datagrams (the
+// transceiver's receive loop and the KHL fetch) use parseG2UDPFrame with a
+// reassembler, which also inflates.
 func decodeG2UDPFrame(b []byte) ([]byte, error) {
 	f, err := parseG2UDPFrame(b)
 	if err != nil {
@@ -121,6 +172,9 @@ func decodeG2UDPFrame(b []byte) ([]byte, error) {
 	}
 	if f.count != 1 {
 		return nil, errG2UDPFrame
+	}
+	if f.deflated {
+		return g2UDPInflate(f.body)
 	}
 	return f.body, nil
 }
@@ -134,11 +188,12 @@ type g2UDPKey struct {
 
 // g2UDPPartial holds the fragments received so far for one message.
 type g2UDPPartial struct {
-	count   uint8
-	parts   [][]byte // index part-1; nil means not yet received
-	have    int
-	size    int
-	started time.Time
+	count    uint8
+	parts    [][]byte // index part-1; nil means not yet received
+	have     int
+	size     int
+	deflated bool // set from part 1's deflate flag
+	started  time.Time
 }
 
 // g2UDPReassembler joins multi-fragment GND frames. It is not safe for
@@ -161,11 +216,20 @@ func newG2UDPReassembler() *g2UDPReassembler {
 
 // add takes one validated frame received at now from remote. It returns the
 // complete message body and true when this fragment finished a message. A
-// single-fragment frame returns at once. Duplicates, fragments that disagree
-// with the fragment count of their message, and messages over the size bound
-// are dropped without completing anything.
+// single-fragment frame returns at once. The body is inflated when the message
+// is deflated, so the caller always gets packet bytes. Duplicates, fragments
+// that disagree with the fragment count of their message, messages over the
+// size bound, and messages that fail to inflate are dropped without completing
+// anything.
 func (r *g2UDPReassembler) add(remote string, now time.Time, f g2UDPFrame) ([]byte, bool) {
 	if f.count == 1 {
+		if f.deflated {
+			out, err := g2UDPInflate(f.body)
+			if err != nil {
+				return nil, false
+			}
+			return out, true
+		}
 		return f.body, true
 	}
 	r.expire(now)
@@ -200,6 +264,9 @@ func (r *g2UDPReassembler) add(remote string, now time.Time, f g2UDPFrame) ([]by
 	p.parts[idx] = cp
 	p.have++
 	p.size += len(cp)
+	if idx == 0 {
+		p.deflated = f.deflated
+	}
 	if p.have < int(p.count) {
 		return nil, false
 	}
@@ -208,6 +275,13 @@ func (r *g2UDPReassembler) add(remote string, now time.Time, f g2UDPFrame) ([]by
 	out := make([]byte, 0, p.size)
 	for _, part := range p.parts {
 		out = append(out, part...)
+	}
+	if p.deflated {
+		inflated, err := g2UDPInflate(out)
+		if err != nil {
+			return nil, false
+		}
+		return inflated, true
 	}
 	return out, true
 }

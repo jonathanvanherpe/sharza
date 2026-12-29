@@ -6,6 +6,74 @@ blocker.
 
 ## Resolved in this cycle
 
+### Gnutella2 UDP: deflated payloads are inflated (2026-12-29)
+
+`parseG2UDPFrame` no longer refuses the deflate flag (0x01). On part 1 with the
+flag set, the payload must be at least 2 bytes and open with a valid zlib
+header (RFC 1950), or the frame is refused before it is acknowledged. The body
+is inflated once the message is complete. A single-fragment frame is inflated in
+`add` at once. A multi-fragment message is inflated after the reassembler joins
+it. So the receive loop gets packet bytes either way. `decodeG2UDPFrame` inflates
+its single-fragment body and still refuses fragments. `khl.go` did not need a
+change, because the KHL fetch already goes through `add`. Inflation uses
+`compress/zlib` (stdlib, cgo-free), with the output capped at 64 KiB by
+`io.LimitReader`. A stream that inflates past the cap, is truncated or is
+corrupt drops the message. Reassembly bounds, the ACKME order and the
+Gnutella 1 decoder are unchanged.
+
+Decisions made here:
+- The deflate flag is read on part 1 only, the fragment gtk checks the zlib
+  header on. A message is inflated when its part 1 carried the flag, and the
+  flag on parts 2..n is ignored.
+- The header check accepts any RFC 1950-valid header (method 8, window at most
+  32 KiB, no preset dictionary, check value a multiple of 31), not only
+  `0x78`. The brief said `0x78 + check`. `TestG2ZlibHeader` pins this.
+
+Tests, in `g2udp_test.go`:
+- `TestG2UDPDeliversDeflatedSingleFragment`: a deflated `/PO` and `/KHLA` over
+  real UDP are delivered inflated, with the original type and payload.
+- `TestG2UDPDropsDeflatedBadInput`: a wrong header, a one-byte body, a bad check
+  value, a valid header on a corrupt stream, and an uncompressed body are all
+  dropped, with a sentinel after them.
+- `TestG2UDPDeflatedBadHeaderNotAcked`: a reliable deflated frame with a wrong
+  header gets no ACK.
+- `TestG2UDPDropsDeflatedOverBound`: a deflated `/PO` that inflates past 64 KiB
+  is dropped, with a sentinel after it. `TestG2InflateBound` pins the edge
+  (exactly 64 KiB is accepted, one byte more is refused).
+- `TestG2ReassemblyDeflatedMultiFragment` and
+  `TestG2UDPReassemblesDeflatedMultiFragment`: a deflated message in three
+  fragments, out of order, is joined, inflated and delivered once.
+- `TestG2UDPDropsUnsupportedFrames`: the deflate case now uses a body with no
+  zlib header. The test is kept, not deleted.
+- `TestG2UDPDecodeG2UDPFrameInflates`: the stateless path inflates, and still
+  refuses a deflated fragment.
+
+Mutation checks, each restored byte-for-byte afterwards:
+- Removing both inflate calls in `add` turns
+  `TestG2UDPDeliversDeflatedSingleFragment`,
+  `TestG2ReassemblyDeflatedMultiFragment` and
+  `TestG2UDPReassemblesDeflatedMultiFragment` red.
+- Removing the parse-time header check leaves the drop test green, because
+  inflate also rejects those bodies. `TestG2UDPDeflatedBadHeaderNotAcked` turns
+  red instead, since without the check the frame would be acknowledged. So the
+  ACK test is what pins the refusal order.
+
+**Evidence level: scripted only.** No gtk-gnutella oracle run reaches this path.
+gtk never answers KHLR, and it drops Q2 over UDP, so it sends no deflated KHLA
+or hit that Sharza could be checked against. **P1 bullet 5 is not ticked.**
+`docs/ROADMAP.md` was not touched.
+
+**Oracle run, 2026-12-29** (`GTK_GNUTELLA_BIN` set to the reference binary):
+- PASS: `TestGTK_GnutellaBrowseOracle`, `TestGTK_GnutellaForwardOracle`,
+  `TestGTK_GnutellaPushOracle`, `TestGTK_GnutellaOracle`.
+- FAIL: `TestGTK_Gnutella2Oracle`. Its UDP `/PI` to `/PO` assertions run first
+  and did not fail. It fails at the G2 TCP step: `peer refused g2 link: 403 Need
+  a G2 Hub`. The earlier entry in this file recorded a PASS on repeated runs,
+  so this gtk instance has changed state.
+- FAIL: `TestGTK_GnutellaRelayOracle`, blocked as recorded in its entry below.
+- Both FAILs also reproduce on a clean worktree of HEAD (`1ca46c2`) with no
+  change applied, so neither comes from this change.
+
 ### P4 amuled oracle passes on loopback, after two wire fixes and four harness fixes (2026-12-29)
 
 `TestAmuledOracle` runs against a real `amuled` (amule-daemon 1:2.3.3, aMuleD
@@ -206,10 +274,9 @@ source and left open, not faked:
   ACKME flag (0x02) is delivered, but no ACK is sent, so gtk would retransmit it.
   gtk's `/PO` is unreliable, so the oracle does not hit this. The ACK path is a
   separate item.
-- **Deflated frames are dropped; multi-fragment reassembly is now built**
-  (see "Gnutella2 UDP reassembly" above). Inflation of deflated G2 UDP payloads
-  is still not built, so a deflated KHLA or hit from gtk is still dropped. Acknowledgments
-  (ACKME) are still not sent.
+- **Deflated frames are now inflated; multi-fragment reassembly is built**
+  (see "Gnutella2 UDP reassembly" and "Gnutella2 UDP: deflated payloads are
+  inflated" above). Acknowledgments (ACKME) are still not sent.
 - **`khl.go` fragment reassembly: resolved** (see "Gnutella2 KHL fetch" above).
   `fetchKHLHosts` now joins fragmented KHLA datagrams.
 - **`ukhl:` and live G2 population checks**, and the default `gnutella_caches`,
@@ -666,6 +733,27 @@ Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
 They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
+
+### G2 UDP inflate: what the change leaves out (2026-12-29)
+
+Out of scope for the deflate slice, and still open:
+- **ACK for incoming acknowledgments (count 0).** They are still refused, not
+  handled.
+- **Deflated outbound frames.** Sharza still sends uncompressed, so no peer is
+  asked to inflate anything it sends.
+- **G2 TCP link, `QH2`, and the query/hit round trip.** None of it exists yet.
+- **`ukhl:` live verification and the default `gnutella_caches`.** Unchanged.
+- **The KHL oracle.** gtk-gnutella cannot reach it (see the entry above).
+
+Unverified, against real peers:
+- Whether gtk sets the deflate flag on only some fragments. The flag is read on
+  part 1 only, as gtk checks the zlib header there. This is our reading of
+  `core/udp.c`, not checked against a capture.
+- Whether any real peer sends a valid zlib header other than `0x78` in its
+  first byte. The check accepts any RFC 1950-valid header, which is wider than
+  the brief's `0x78`.
+- Whether gtk ever sends a deflated KHLA or hit at all. The change is correct
+  against the spec and our own tests, and no gtk oracle run has shown it.
 
 ### G2 KHL fetch: what the reassembly change does not cover (2026-12-29)
 
