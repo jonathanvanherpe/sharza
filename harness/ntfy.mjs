@@ -11,7 +11,8 @@
 import http from "node:http";
 import https from "node:https";
 import dns from "node:dns";
-import { URL } from "node:url";
+import path from "node:path";
+import { URL, fileURLToPath } from "node:url";
 
 const DEFAULT_TOPIC = process.env.NTFY_TOPIC || "sharza";
 const PRIORITY_MAP = { min: 1, low: 2, default: 3, high: 4, urgent: 5 };
@@ -179,4 +180,29 @@ function httpGet(url, timeoutMs) {
 
 export function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+// CLI for shell callers (such as sharza-dev-loop.sh): pipe the message on
+// stdin. Reuses the same IPv4-pinned notify() and NTFY_URL/NTFY_TOPIC settings
+// as the harness, and honours NTFY_TITLE/NTFY_TAGS/NTFY_PRIORITY overrides.
+const invokedDirectly =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (invokedDirectly && process.argv[2] === "--send") {
+  let message = "";
+  for await (const chunk of process.stdin) message += chunk;
+  message = message.trim();
+  if (!message) {
+    console.error("ntfy.mjs --send: empty message on stdin");
+    process.exit(2);
+  }
+  const result = await notify(message, {
+    title: process.env.NTFY_TITLE || "Sharza",
+    priority: process.env.NTFY_PRIORITY || "high",
+    tags: (process.env.NTFY_TAGS || "warning").split(",").filter(Boolean),
+  });
+  if (!result.ok) {
+    console.error(`ntfy.mjs --send: notification failed: ${result.error ?? result.status}`);
+    process.exit(1);
+  }
 }

@@ -146,3 +146,137 @@ func TestConstructorVariants(t *testing.T) {
 		t.Fatalf("block count = %d", sw4.BlockCount())
 	}
 }
+
+// A Gnutella-only contribution to a job that has a verifiable source must stay
+// unverified and unusable: no lease, no completion, no stored bytes. The
+// verifiable network can still complete the job.
+func TestGnutellaOnlyContributionUnverifiedWhenVerifiableSourceExists(t *testing.T) {
+	sw := newSwarm(3)
+	sw.AddNetwork("bt")
+	sw.AddNetwork("gnutella")
+
+	if got := sw.Lease("gnutella", 10); len(got) != 0 {
+		t.Fatalf("Gnutella leased %v in a job with a verifiable source", got)
+	}
+	if sw.Complete("gnutella", 0, []byte("unverified")) {
+		t.Fatal("Gnutella completion accepted")
+	}
+	if sw.MarkVerified("gnutella", 0) {
+		t.Fatal("Gnutella MarkVerified accepted")
+	}
+	if sw.HasBlock(0) || sw.Block(0) != nil {
+		t.Fatal("refused Gnutella bytes were stored")
+	}
+	if sw.IsVerified(0) || sw.VerifiedCount() != 0 {
+		t.Fatal("refused Gnutella completion verified a block")
+	}
+	if sw.IsComplete() {
+		t.Fatal("IsComplete true after Gnutella-only contribution")
+	}
+	if len(sw.Unverified()) != 3 {
+		t.Fatalf("Unverified len = %d, want 3", len(sw.Unverified()))
+	}
+
+	// The verifiable network still completes the job.
+	for _, b := range sw.Lease("bt", 3) {
+		if !sw.Complete("bt", b, []byte{byte(b)}) {
+			t.Fatalf("bt Complete(%d) returned false", b)
+		}
+	}
+	if !sw.IsComplete() {
+		t.Fatal("IsComplete false after bt completed every block")
+	}
+}
+
+// In a mixed job, blocks verified by BitTorrent are kept, and Gnutella cannot
+// take over or re-verify them. Gnutella does not get the remaining blocks
+// either, so ed2k must finish them and they are attributed to ed2k only.
+func TestMixedJobGnutellaBlocksNotAcceptedAsVerified(t *testing.T) {
+	sw := newSwarm(3)
+	sw.AddNetwork("bt")
+	sw.AddNetwork("ed2k")
+	sw.AddNetwork("gnutella")
+
+	first := sw.Lease("bt", 1)
+	if len(first) != 1 {
+		t.Fatalf("bt lease = %v, want 1 block", first)
+	}
+	if !sw.Complete("bt", first[0], []byte("bt-bytes")) {
+		t.Fatal("bt Complete returned false")
+	}
+	if got := sw.Lease("gnutella", 10); len(got) != 0 {
+		t.Fatalf("Gnutella leased %v in a mixed job", got)
+	}
+	for i := uint64(0); i < sw.BlockCount(); i++ {
+		if i == first[0] {
+			continue
+		}
+		if sw.Complete("gnutella", i, []byte("gnu-bytes")) {
+			t.Fatalf("Gnutella completion of block %d accepted", i)
+		}
+	}
+	if sw.IsComplete() {
+		t.Fatal("IsComplete true with Gnutella-only blocks outstanding")
+	}
+	for _, b := range sw.VerifiedBlocks() {
+		if sw.VerifiedBy(b) == "gnutella" {
+			t.Fatalf("block %d verified by gnutella", b)
+		}
+	}
+	for _, b := range sw.Lease("ed2k", 10) {
+		if !sw.Complete("ed2k", b, []byte{byte(b)}) {
+			t.Fatalf("ed2k Complete(%d) returned false", b)
+		}
+	}
+	if !sw.IsComplete() {
+		t.Fatal("IsComplete false after ed2k finished the job")
+	}
+	if got := sw.VerifiedBy(first[0]); got != "bt" {
+		t.Fatalf("VerifiedBy(bt block) = %q, want bt", got)
+	}
+}
+
+// A block already leased to Gnutella before a verifiable source appears is
+// refused at completion. The Gnutella lease is released, so the verifiable
+// network can take the block.
+func TestGnutellaCompletionRefusedAfterVerifiableSourceAppears(t *testing.T) {
+	sw := newSwarm(2)
+	leased := sw.Lease("gnutella", 1)
+	if len(leased) != 1 {
+		t.Fatalf("gnutella lease = %v, want 1 block", leased)
+	}
+	sw.AddNetwork("bt")
+	idx := leased[0]
+	if sw.Complete("gnutella", idx, []byte("late")) {
+		t.Fatal("Gnutella completion accepted after a verifiable source appeared")
+	}
+	if sw.HasBlock(idx) || sw.IsVerified(idx) {
+		t.Fatal("refused Gnutella completion stored or verified the block")
+	}
+	got := sw.Lease("bt", 2)
+	found := false
+	for _, b := range got {
+		if b == idx {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("bt could not lease released block %d (got %v)", idx, got)
+	}
+}
+
+// Without a verifiable source the trust gate is off, so a Gnutella-only swarm
+// keeps the behaviour the gnutella whole-file engine adapter depends on.
+// Whether that behaviour is acceptable is an open question in docs/handoff.md.
+func TestGnutellaOnlySwarmUnchangedWithoutVerifiableSource(t *testing.T) {
+	sw := newSwarm(2)
+	sw.AddNetwork("gnutella")
+	for i := uint64(0); i < sw.BlockCount(); i++ {
+		if !sw.Complete("gnutella", i, []byte("x")) {
+			t.Fatalf("Complete(gnutella, %d) refused with no verifiable source", i)
+		}
+	}
+	if !sw.IsComplete() {
+		t.Fatal("IsComplete false for a Gnutella-only swarm that completed every block")
+	}
+}

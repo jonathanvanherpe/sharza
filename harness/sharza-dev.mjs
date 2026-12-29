@@ -211,6 +211,26 @@ function gitSucceeds(args) {
   }
 }
 
+/**
+ * Guard the commit step against landing a cycle on the wrong branch.
+ *
+ * The cycle creates its agent branch up front, but the agent runs for up to
+ * two hours. If something switches branches in that window (for example a
+ * manual `git checkout main`), committing without checking would put the
+ * verified work on main while `git push -u origin <branch>` pushes an
+ * untouched ref and PR creation fails with a misleading Validation Failed.
+ * Returns null when it is safe to commit, otherwise the reason to refuse.
+ */
+export function checkCycleBranch(currentBranch, expectedBranch) {
+  if (currentBranch !== expectedBranch) {
+    return `refusing to commit: expected branch ${expectedBranch}, on ${currentBranch || "(detached HEAD)"}`;
+  }
+  if (currentBranch === "main") {
+    return "refusing to commit: the harness never commits on main";
+  }
+  return null;
+}
+
 function taskId() {
   // Date-based so branches sort chronologically in git log --oneline.
   const d = new Date();
@@ -876,7 +896,23 @@ async function main(argv) {
     return 1;
   }
 
-  // 5. Commit and push.
+  // 5. Commit and push. Refuse to commit if the checkout moved off this
+  // cycle's branch while the agent ran; the loop's reset cleans up the
+  // uncommitted work before trying again.
+  const branchMismatch = checkCycleBranch(git(["branch", "--show-current"]), branch);
+  if (branchMismatch) {
+    console.error(`\n${branchMismatch}`);
+    await notify(
+      buildFailureMessage({ id, why: branchMismatch, agentText, branch }),
+      {
+        title: "Sharza harness",
+        priority: "high",
+        tags: ["x"],
+        url: sid ? appDeepLink(sid) : undefined,
+      },
+    );
+    return 1;
+  }
   git(["add", "-A"]);
   git([
     "commit",
