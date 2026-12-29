@@ -1158,3 +1158,35 @@ Left open, each for a later slice:
   scheduler), Push oracle (bullet 3), query forwarding and horizon routing
   (bullet 4), G2 beyond KHL (bullet 5), default `gnutella_caches`, live `ukhl:`
   verification, and Level 2 leased scheduling.
+
+### BitTorrent upload oracle: Sharza seeds, Transmission leeches (2026-12-29)
+
+`TestTransmissionUploadOracle` (`oracle_transmission_upload_test.go`) runs
+`/usr/bin/transmission-daemon` as a leecher against a Sharza `bt` seeder on
+loopback, using a 1 MiB single-file torrent from `transmission-create`. Transmission
+has DHT, LPD, PEX, uTP and port mapping off, and RPC on loopback. Sharza dials
+Transmission's peer port, because Transmission has no CLI for adding peers.
+Completion is read from `transmission-remote -l` (100%), the output bytes are
+compared to the seed, and the seeder's `BytesWrittenData` must cover the file.
+It reports `--- PASS` in about 11 s, also under `-race` with `-count=2`.
+
+Mutation check: the seeder's file was overwritten with inverted bytes after it
+announced. Transmission stayed at `0.00%` and the test failed at its 120 s
+deadline. The mutation was reverted and the file is clean against the pre-mutation
+copy. No production code changed.
+
+Decisions and open points:
+- **Reverse direction counted as the exit gate.** The brief reads "completes a
+  differential exchange" as needing both directions. This test covers the upload
+  leg. Whether the P3 bullet is ticked is still a maintainer call. `ROADMAP.md`
+  was not touched.
+- **The download oracle is still gated on `TRANSMISSION_BIN`.** The brief asked
+  for an env-free upload test, and that one is hard-coded to `/usr/bin`. The
+  download test was not edited, so running `TestTransmissionOracle` needs
+  `TRANSMISSION_BIN` set to print PASS rather than SKIP.
+- **PEX is turned off through `settings.json`.** Transmission has no CLI flag for
+  PEX, so the test writes it into the config dir.
+- Out of scope, unchanged: per-job rate limits, restart and no-re-download (see
+  `TestTorrentSurvivesRestart`), and any RPC, store or web UI change.
+- The tree also holds uncommitted edits under `internal/engine/gnutella/` that
+  this item did not make. They were left alone.
