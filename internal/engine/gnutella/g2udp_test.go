@@ -3,6 +3,8 @@
 package gnutella
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"net"
@@ -199,16 +201,18 @@ func TestG2UDPDropsUnframedDatagram(t *testing.T) {
 }
 
 // TestG2UDPDropsUnsupportedFrames covers the frame forms this transceiver
-// still refuses: a deflated payload, an acknowledgment (count 0), an unknown
-// critical flag, and another tag. Multi-fragment frames are reassembled and
-// are not in this list. A framed sentinel after them makes the drops
-// observable.
+// still refuses: a deflate flag on a body with no zlib header, an
+// acknowledgment (count 0), an unknown critical flag, and another tag.
+// Deflated frames with a valid zlib header are inflated and delivered; see
+// TestG2UDPDeliversDeflatedSingleFragment. Multi-fragment frames are
+// reassembled and are not in this list. A framed sentinel after them makes
+// the drops observable.
 func TestG2UDPDropsUnsupportedFrames(t *testing.T) {
 	srv, got := g2UDPRecorder(t)
 	conn := rawUDP(t, srv.Addr())
 	body, _ := EncodeG2Packet(&G2Packet{Type: "PO"})
 	bad := [][]byte{
-		{'G', 'N', 'D', 0x01, 0, 1, 1, 1}, // deflated
+		{'G', 'N', 'D', 0x01, 0, 1, 1, 1}, // deflate flag, but the body is not zlib
 		{'G', 'N', 'D', 0x00, 0, 1, 0, 0}, // acknowledgment, count 0
 		{'G', 'N', 'D', 0x04, 0, 1, 1, 1}, // critical flag 0x04 set
 		{'G', 'N', 'A', 0x00, 0, 1, 1, 1}, // another tag (GTA), not G2
@@ -770,4 +774,244 @@ func mustEncodeG2(t *testing.T, p *G2Packet) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// zlibBytes returns b as a zlib stream (RFC 1950), as gtk-gnutella's deflate
+// flag implies.
+func zlibBytes(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// g2DeflatedFragments encodes pkt, compresses the whole packet as one zlib
+// stream, and splits the compressed bytes into n GND fragments that share one
+// sequence number and carry the deflate flag. Fragments are returned in part
+// order.
+func g2DeflatedFragments(t *testing.T, pkt *G2Packet, seq uint16, n int) [][]byte {
+	t.Helper()
+	z := zlibBytes(t, mustEncodeG2(t, pkt))
+	size := (len(z) + n - 1) / n
+	frames := make([][]byte, 0, n)
+	for i := 0; i < n; i++ {
+		lo, hi := i*size, (i+1)*size
+		if hi > len(z) {
+			hi = len(z)
+		}
+		frame := g2UDPHeader(g2UDPFlagDeflated, seq, uint8(i+1), uint8(n))
+		frames = append(frames, append(frame, z[lo:hi]...))
+	}
+	return frames
+}
+
+// TestG2UDPDeliversDeflatedSingleFragment sends a zlib-deflated single-fragment
+// /PO and /KHLA over real UDP. Each must be delivered inflated, with the type
+// and payload of the packet that was compressed.
+func TestG2UDPDeliversDeflatedSingleFragment(t *testing.T) {
+	for _, pkt := range []*G2Packet{
+		{Type: "PO", Payload: []byte{1, 2, 3, 4}},
+		{Type: "KHLA", Payload: []byte("some host list bytes")},
+	} {
+		t.Run(pkt.Type, func(t *testing.T) {
+			srv, got := g2UDPRecorder(t)
+			conn := rawUDP(t, srv.Addr())
+			frame := append(g2UDPHeader(g2UDPFlagDeflated, 0x2222, 1, 1), zlibBytes(t, mustEncodeG2(t, pkt))...)
+			if _, err := conn.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case p := <-got:
+				if p.Type != pkt.Type || !bytesEqual(p.Payload, pkt.Payload) {
+					t.Fatalf("delivered type %q payload % x; want %q payload % x", p.Type, p.Payload, pkt.Type, pkt.Payload)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("deflated frame was not delivered")
+			}
+		})
+	}
+}
+
+// TestG2UDPDropsDeflatedBadInput covers the deflated frames that must not be
+// delivered: a body whose zlib header is wrong, a body too short to carry a
+// header, and a valid header followed by a corrupt stream. A framed sentinel
+// after them proves the listener is still running.
+func TestG2UDPDropsDeflatedBadInput(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	good := zlibBytes(t, mustEncodeG2(t, &G2Packet{Type: "PO"}))
+
+	badHeader := append([]byte(nil), good...)
+	badHeader[0] = 0x79 // compression method 9, not deflate
+	corruptBody := append([]byte{good[0], good[1]}, bytes.Repeat([]byte{0xff}, 16)...)
+	bad := [][]byte{
+		append(g2UDPHeader(g2UDPFlagDeflated, 1, 1, 1), badHeader...),
+		append(g2UDPHeader(g2UDPFlagDeflated, 2, 1, 1), 0x78),                                      // one byte, no header
+		append(g2UDPHeader(g2UDPFlagDeflated, 3, 1, 1), 0x78, 0x00),                                // check bits wrong
+		append(g2UDPHeader(g2UDPFlagDeflated, 4, 1, 1), corruptBody...),                            // valid header, corrupt stream
+		append(g2UDPHeader(g2UDPFlagDeflated, 5, 1, 1), mustEncodeG2(t, &G2Packet{Type: "PO"})...), // not zlib at all
+	}
+	for _, d := range bad {
+		if _, err := conn.Write(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Write(encodeG2UDPFrame(9, []byte{0x08, 'P', 'I'})); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case pkt := <-got:
+		if pkt.Type != "PI" {
+			t.Fatalf("delivered %q; a bad deflated frame got through before the sentinel", pkt.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sentinel not delivered")
+	}
+}
+
+// TestG2UDPDeflatedBadHeaderNotAcked: a reliable (ACKME) deflated frame whose
+// part-1 zlib header is wrong is refused at parse time, before acknowledgment,
+// as gtk does. So no ACK comes back. Without the parse-time check the frame
+// would be acknowledged and only dropped later, at inflate.
+func TestG2UDPDeflatedBadHeaderNotAcked(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	z := zlibBytes(t, mustEncodeG2(t, &G2Packet{Type: "PO"}))
+	z[0] = 0x79 // method 9, not deflate
+	frame := append(g2UDPHeader(g2UDPFlagDeflated|g2UDPFlagAckMe, 0x4444, 1, 1), z...)
+	if _, err := conn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	expectNoG2UDPAck(t, conn, 200*time.Millisecond)
+	select {
+	case pkt := <-got:
+		t.Fatalf("delivered %q from a frame with a bad zlib header", pkt.Type)
+	default:
+	}
+}
+
+// TestG2UDPDropsDeflatedOverBound sends a deflated /PO whose inflated packet is
+// larger than g2UDPMaxMessage. The compressed datagram is small, so the bound is
+// the only thing that stops it. Without the bound the packet would be
+// delivered, and the sentinel after it would not be the first delivery.
+func TestG2UDPDropsDeflatedOverBound(t *testing.T) {
+	big := &G2Packet{Type: "PO", Payload: make([]byte, g2UDPMaxMessage+1024)}
+	inflated := mustEncodeG2(t, big)
+	if len(inflated) <= g2UDPMaxMessage {
+		t.Fatalf("test packet is %d bytes, want over %d", len(inflated), g2UDPMaxMessage)
+	}
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	frame := append(g2UDPHeader(g2UDPFlagDeflated, 0x3333, 1, 1), zlibBytes(t, inflated)...)
+	if _, err := conn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(encodeG2UDPFrame(10, []byte{0x08, 'P', 'I'})); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case pkt := <-got:
+		if pkt.Type != "PI" {
+			t.Fatalf("delivered %q; an over-bound inflated payload got through", pkt.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sentinel not delivered")
+	}
+}
+
+// TestG2InflateBound pins the inflate cap at its edge: a stream that inflates
+// to exactly g2UDPMaxMessage is accepted, and one byte more is refused.
+func TestG2InflateBound(t *testing.T) {
+	at := make([]byte, g2UDPMaxMessage)
+	out, err := g2UDPInflate(zlibBytes(t, at))
+	if err != nil || len(out) != g2UDPMaxMessage {
+		t.Fatalf("at the bound: len %d, err %v; want %d, nil", len(out), err, g2UDPMaxMessage)
+	}
+	if _, err := g2UDPInflate(zlibBytes(t, make([]byte, g2UDPMaxMessage+1))); err == nil {
+		t.Fatal("one byte over the bound was inflated")
+	}
+}
+
+// TestG2ZlibHeader checks the RFC 1950 header test on its own. 0x78 0x9c and
+// the other valid check bytes pass. A wrong method, a wrong check value, a
+// preset dictionary and a one-byte body are refused.
+func TestG2ZlibHeader(t *testing.T) {
+	for _, h := range [][]byte{{0x78, 0x01}, {0x78, 0x9c}, {0x78, 0xda}} {
+		if !g2UDPZlibHeaderOK(h) {
+			t.Errorf("header % x refused, want accepted", h)
+		}
+	}
+	for _, h := range [][]byte{{0x79, 0x9c}, {0x78, 0x00}, {0x78, 0xbb}, {0x78}, {}} {
+		if g2UDPZlibHeaderOK(h) {
+			t.Errorf("header % x accepted, want refused", h)
+		}
+	}
+}
+
+// TestG2ReassemblyDeflatedMultiFragment: a deflated message split into three
+// fragments, each carrying the deflate flag, is joined and inflated. It is
+// delivered once, with the packet that was compressed, and fragments that
+// arrive out of order are handled the same way.
+func TestG2ReassemblyDeflatedMultiFragment(t *testing.T) {
+	pkt := bigG2Packet()
+	want := mustEncodeG2(t, pkt)
+	frames := g2DeflatedFragments(t, pkt, 42, 3)
+	re := newG2UDPReassembler()
+	body, ok := reassembleAll(t, re, "a", time.Unix(0, 0), [][]byte{frames[2], frames[0], frames[1]})
+	if !ok {
+		t.Fatal("deflated fragments did not complete")
+	}
+	if !bytesEqual(body, want) {
+		t.Fatal("reassembled body is not the inflated packet")
+	}
+	if len(re.pending) != 0 {
+		t.Fatalf("%d partials left after completion", len(re.pending))
+	}
+}
+
+// TestG2UDPReassemblesDeflatedMultiFragment is the end-to-end leg of the
+// deflated multi-fragment case: three deflated fragments over real UDP, out of
+// order, delivered once and inflated.
+func TestG2UDPReassemblesDeflatedMultiFragment(t *testing.T) {
+	srv, got := g2UDPRecorder(t)
+	conn := rawUDP(t, srv.Addr())
+	pkt := bigG2Packet()
+	frames := g2DeflatedFragments(t, pkt, 88, 3)
+	for _, idx := range []int{1, 2, 0} {
+		if _, err := conn.Write(frames[idx]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case p := <-got:
+		if p.Type != "PO" || !bytesEqual(p.Payload, pkt.Payload) {
+			t.Fatalf("delivered type %q, payload len %d; want PO with %d bytes", p.Type, len(p.Payload), len(pkt.Payload))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("deflated message was not delivered")
+	}
+	select {
+	case p := <-got:
+		t.Fatalf("message delivered twice (%q)", p.Type)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// TestG2UDPDecodeG2UDPFrameInflates: the stateless single-fragment path inflates
+// a deflated body and still refuses a deflated fragment.
+func TestG2UDPDecodeG2UDPFrameInflates(t *testing.T) {
+	want := mustEncodeG2(t, &G2Packet{Type: "KHLA", Payload: []byte("hosts")})
+	got, err := decodeG2UDPFrame(append(g2UDPHeader(g2UDPFlagDeflated, 5, 1, 1), zlibBytes(t, want)...))
+	if err != nil || !bytesEqual(got, want) {
+		t.Fatalf("decodeG2UDPFrame = % x, %v; want the inflated packet", got, err)
+	}
+	if _, err := decodeG2UDPFrame(append(g2UDPHeader(g2UDPFlagDeflated, 5, 1, 2), zlibBytes(t, want)...)); err == nil {
+		t.Fatal("stateless path accepted a deflated fragment")
+	}
 }
