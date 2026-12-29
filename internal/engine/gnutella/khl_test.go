@@ -265,3 +265,90 @@ func TestParseKHLEndpoint(t *testing.T) {
 		}
 	}
 }
+
+// khlTestFrame wraps body as fragment part of count under seq, the wire form
+// a GND-framed multi-fragment G2 datagram takes (flags 0, not deflated).
+func khlTestFrame(seq uint16, part, count uint8, body []byte) []byte {
+	out := make([]byte, g2UDPHeaderLen, g2UDPHeaderLen+len(body))
+	copy(out, g2UDPTag)
+	binary.BigEndian.PutUint16(out[4:6], seq)
+	out[6] = part
+	out[7] = count
+	return append(out, body...)
+}
+
+// TestKHLFetchReassemblesFragmentedKHLA: a KHLA split into three GND fragments
+// arrives over real UDP out of order with one duplicate. The fetch must join
+// the fragments and parse the host list once. The responder is a bare UDP
+// socket, not a G2UDP transceiver, so the test drives the wire bytes itself.
+// Bypassing the reassembler (dropping count > 1 in fetchKHLHosts) makes it fail.
+func TestKHLFetchReassemblesFragmentedKHLA(t *testing.T) {
+	ans := &G2Packet{Type: "KHLA", Compound: true, Children: []*G2Packet{
+		{Type: "CH", Payload: khlInlineAddr("127.0.0.1", 6346, 2001, true)},
+		{Type: "CH", Payload: khlInlineAddr("127.0.0.2", 6347, 2002, true)},
+		{Type: "CH", Payload: khlInlineAddr("127.0.0.3", 6348, 2003, true)},
+		{Type: "TS", Payload: khlUint32Bytes(1000)},
+	}}
+	body, err := EncodeG2Packet(ans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := len(body)/3, 2*len(body)/3
+	p1, p2, p3 := body[:c1], body[c1:c2], body[c2:]
+
+	resp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Close()
+
+	const seq = 7
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 65535)
+		_ = resp.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, remote, err := resp.ReadFromUDP(buf)
+		if err != nil {
+			t.Errorf("responder: read KHLR: %v", err)
+			return
+		}
+		f, err := parseG2UDPFrame(buf[:n])
+		if err != nil {
+			t.Errorf("responder: request frame: %v", err)
+			return
+		}
+		req, err := DecodeG2Packet(f.body)
+		if err != nil || req.Type != "KHLR" {
+			t.Errorf("responder: request = %+v, err %v; want KHLR", req, err)
+			return
+		}
+		// Out of order, with part 1 sent twice.
+		for _, d := range [][]byte{
+			khlTestFrame(seq, 3, 3, p3),
+			khlTestFrame(seq, 1, 3, p1),
+			khlTestFrame(seq, 1, 3, p1),
+			khlTestFrame(seq, 2, 3, p2),
+		} {
+			if _, err := resp.WriteToUDP(d, remote); err != nil {
+				t.Errorf("responder: send fragment: %v", err)
+				return
+			}
+		}
+	}()
+
+	hosts, err := fetchKHLHosts(context.Background(), resp.LocalAddr().String(), true)
+	<-done
+	if err != nil {
+		t.Fatalf("fetchKHLHosts: %v", err)
+	}
+	want := []string{"127.0.0.1:6346", "127.0.0.2:6347", "127.0.0.3:6348"}
+	if len(hosts) != len(want) {
+		t.Fatalf("hosts = %d, want %d (fragmented KHLA not joined?): %+v", len(hosts), len(want), hosts)
+	}
+	for i, h := range hosts {
+		if h.Addr != want[i] {
+			t.Errorf("host[%d] = %q, want %q", i, h.Addr, want[i])
+		}
+	}
+}

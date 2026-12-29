@@ -6,6 +6,26 @@ blocker.
 
 ## Resolved in this cycle
 
+### Gnutella2 KHL fetch: fragmented KHLA is joined (2026-12-29)
+
+`fetchKHLHosts` (`khl.go`) no longer calls the stateless `decodeG2UDPFrame`. It
+feeds each datagram through `parseG2UDPFrame` and a per-exchange
+`g2UDPReassembler`, so a KHLA split across datagrams is joined under the same
+bounds as the transceiver (10 s, 64 messages, 64 KiB). The single-fragment path
+is unchanged: `add` returns a count-1 body at once. `g2udp.go` changed only in
+the `decodeG2UDPFrame` doc comment. Its behaviour, including refusing fragments,
+is untouched, and a test still covers it.
+
+Test: `TestKHLFetchReassemblesFragmentedKHLA` (`khl_test.go`). A bare UDP socket
+answers the KHLR with a three-fragment KHLA, sent as part 3, part 1, part 1
+again, part 2. The fetch must return the three hosts in order. Mutation:
+refusing `count != 1` in `fetchKHLHosts` returns zero hosts and the test goes
+red. The file was restored afterwards.
+
+**Evidence level: scripted only.** gtk-gnutella never answers KHLR (see the
+open question below), so no oracle run covers this path. **P1 bullet 5 is not
+ticked.** `docs/ROADMAP.md` was not touched.
+
 ### Gnutella2 UDP: gtk-gnutella oracle passes, and it exposed two wire mismatches (2026-12-29)
 
 `TestGTK_Gnutella2Oracle` (`oracle_gtkgnutella_g2_test.go`) runs gtk-gnutella
@@ -110,10 +130,8 @@ source and left open, not faked:
   (see "Gnutella2 UDP reassembly" above). Inflation of deflated G2 UDP payloads
   is still not built, so a deflated KHLA or hit from gtk is still dropped. Acknowledgments
   (ACKME) are still not sent.
-- **`khl.go` is still single-fragment only.** `fetchKHLHosts` calls the
-  stateless `decodeG2UDPFrame`, which refuses fragments. A KHLA that gtk
-  fragments would still be lost on that path. Moving it onto the reassembler
-  is a separate change and was out of scope for this item.
+- **`khl.go` fragment reassembly: resolved** (see "Gnutella2 KHL fetch" above).
+  `fetchKHLHosts` now joins fragmented KHLA datagrams.
 - **`ukhl:` and live G2 population checks**, and the default `gnutella_caches`,
   stay out of scope, as before.
 - **P1 bullet 5 is not ticked.** `docs/ROADMAP.md` was not touched. The
@@ -568,6 +586,16 @@ Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
 They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
+
+### G2 KHL fetch: what the reassembly change does not cover (2026-12-29)
+
+Left out of the KHL reassembly change on purpose: ACKME acknowledgements,
+inflating deflated G2 UDP payloads (a deflated KHLA is still dropped), the live
+`ukhl:` verification and the default `gnutella_caches`, and query/hit over a G2
+TCP link. No gtk-gnutella oracle can check the fragmented KHLA path, because gtk
+never answers KHLR, so only the scripted test covers it. The maintainer should
+decide whether a scripted-only leg is enough for P1 bullet 5, which stays
+unticked.
 
 ### Gnutella relay oracle: blocked, not passing (2026-12-29)
 
