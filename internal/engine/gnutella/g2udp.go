@@ -91,8 +91,9 @@ func parseG2UDPFrame(b []byte) (g2UDPFrame, error) {
 }
 
 // decodeG2UDPFrame returns the packet bytes of a single-fragment, unreliable
-// frame. It is the stateless path used by khl.go, which cannot reassemble.
-// Fragments are refused here; the receive loop reassembles them instead.
+// frame. It is the stateless path: it cannot reassemble, so it refuses
+// fragments. Callers that receive a stream of datagrams (the transceiver's
+// receive loop and the KHL fetch) use parseG2UDPFrame with a reassembler.
 func decodeG2UDPFrame(b []byte) ([]byte, error) {
 	f, err := parseG2UDPFrame(b)
 	if err != nil {

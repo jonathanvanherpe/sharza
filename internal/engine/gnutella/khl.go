@@ -207,11 +207,14 @@ func fetchKHLHosts(ctx context.Context, addr string, allowLoopback bool) ([]KHLH
 	}
 	_ = conn.SetReadDeadline(dl)
 
+	// One reassembler per exchange: a KHLA split across datagrams is joined
+	// here, under the same bounds as the transceiver's receive loop.
+	re := newG2UDPReassembler()
 	var hosts []KHLHost
 	seen := make(map[string]struct{})
 	buf := make([]byte, 65535)
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
+		n, remote, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				break
@@ -221,8 +224,12 @@ func fetchKHLHosts(ctx context.Context, addr string, allowLoopback bool) ([]KHLH
 			}
 			continue
 		}
-		body, err := decodeG2UDPFrame(buf[:n])
+		f, err := parseG2UDPFrame(buf[:n])
 		if err != nil {
+			continue
+		}
+		body, ok := re.add(remote.String(), time.Now(), f)
+		if !ok {
 			continue
 		}
 		pkt, err := DecodeG2Packet(body)
