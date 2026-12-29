@@ -496,11 +496,20 @@ func (e *Engine) FetchViaPush(ctx context.Context, qh QueryHit, hit FileHit, dir
 	if err == nil {
 		return res, nil
 	}
+	// The PUSH goes back the way the hit came: to the peer whose route
+	// the QUERYHIT taught us for this servent. Only a hit with no servent
+	// trailer has no such route, and then any live peer is the best guess.
 	e.mu.Lock()
 	var pc *peerConn
-	for p := range e.peers {
-		pc = p
-		break
+	routed := false
+	if e.routing != nil {
+		pc, routed = e.routing.getServent(qh.ServentID)
+	}
+	if pc == nil {
+		for p := range e.peers {
+			pc = p
+			break
+		}
 	}
 	logf := e.opts.Logf
 	e.mu.Unlock()
@@ -510,6 +519,9 @@ func (e *Engine) FetchViaPush(ctx context.Context, qh QueryHit, hit FileHit, dir
 
 	if pc == nil {
 		return DownloadResult{}, errors.New("gnutella: push: no peer connection")
+	}
+	if logf != nil && !routed {
+		logf("push: no servent route for %x, sending to an arbitrary peer", qh.ServentID)
 	}
 
 	// Callback listener on an ephemeral port, so the pushed connection

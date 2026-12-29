@@ -6,6 +6,45 @@ blocker.
 
 ## Resolved in this cycle
 
+### Gnutella query forwarding: PUSH now follows the QUERYHIT's route (2026-12-29)
+
+Query forwarding and the QUERYHIT reverse path were already in the code. The
+gaps this slice closed were the ones the chain test could not see:
+
+- **PUSH was never routed.** An inbound PUSH was always delivered to `OnPush`,
+  and `FetchViaPush` sent its PUSH to an arbitrary live peer. The routing table
+  now also maps a responding servent's GUID to the peer that delivered its
+  QUERYHIT (`setServent`/`getServent`, learned in `handleQueryHit` for every hit
+  with a non-zero trailer GUID). An inbound PUSH with a live route is forwarded
+  to that peer (TTL down by one, hops up by one, refused back to its sender,
+  dropped at TTL 1, dropped on a repeated descriptor ID). With no route it is
+  delivered to `OnPush` as before. `FetchViaPush` uses the same route, and falls
+  back to an arbitrary peer, with a log line, only when the hit has no trailer.
+- **The reverse table never evicted.** Reverse and servent routes now carry the
+  same two-minute lifetime as the seen set and are swept on every mutation. The
+  clock is a field on the table so expiry is tested without sleeping.
+
+Tests, all over real TCP (`forward_test.go`): a scripted querier and a scripted
+far peer connect to a real engine; the query is checked on the wire at the far
+end (TTL 4, hops 3); a TTL-1 query is answered but not forwarded; a TTL-0 query
+is dropped with no reply and no forward; a hit returns C to B to A with TTL and
+hops advanced, and a hit under a never-forwarded ID does not reach A; a PUSH
+follows the route its servent's hit made, and an unrouted PUSH reaches
+`OnPush`. Plus unit tests for the TTL/hops arithmetic, expiry, and zero-GUID
+handling.
+
+Mutation checks, each reverted after a red run: `forwardTTL` without the
+decrement (`TestForwardTTLAndHopsArithmetic`, forwarding test); `forwardHops`
+without the increment (forwarding test); the TTL-0 drop removed from `readLoop`
+(`TestQueryAtTTLZeroIsDropped`, `TestPingWithZeroTTLIsDropped`); the reverse
+lookup disabled (`TestQueryHitReturnsAlongReverseRoute`); reverse expiry ignored
+(`TestRoutingTableExpiresEntries`); the PUSH route lookup disabled and the
+servent route never recorded (`TestPushRoutedAlongServentRoute`).
+
+The gtk-gnutella search, browse and push oracles still pass; the push oracle
+now takes the route, not the fallback. None of this is multi-hop oracle
+evidence. See the open question below.
+
 ### Gnutella push: gtk-gnutella oracle passes after two fixes (2026-12-29)
 
 `TestGTK_GnutellaPushOracle` runs against gtk-gnutella 1.3.2-31 and reports
@@ -368,20 +407,29 @@ They are listed in `docs/ROADMAP.md` under P1.
   not parsed, so `FetchViaPush` still tries the direct address first, even for
   a hit that says it is firewalled. Reading that flag would skip the wasted
   direct attempt; it is a small follow-up, not a correctness gap.
-- **The PUSH goes out over an arbitrary peer.** `FetchViaPush` picks one peer
-  from the map. A PUSH is meant to travel back along the route the QUERYHIT
-  came by, so with more than one live peer the push may go to the wrong one.
-  The fix needs the Search path to record which peer delivered each hit. The
-  oracle has one peer, so it cannot show this.
 - **The callback address is loopback, so this is not yet a real firewalled
   download.** `FetchViaPush` listens on 127.0.0.1 and advertises 127.0.0.1 in
   the PUSH. A remote servent would connect back to its own loopback, so the
   oracle proves the protocol mechanics but not a push across a network. A
   production push needs the engine's reachable address, and that address
   decision (and the netns test that would exercise it) is not taken here.
-- **Out of scope, unchanged:** query forwarding and horizon routing (bullet 4),
-  pong caching (a maintainer call), Gnutella2 (bullet 5), and the default
-  `gnutella_caches`.
+- **Query forwarding (bullet 4) has no oracle evidence yet.** It is covered by
+  scripted multi-peer tests over real TCP (`forward_test.go`), not by a
+  gtk-gnutella multi-hop run, so ROADMAP keeps the bullet open. The
+  scripted test is the stand-in the brief named. The natural oracle is a
+  scripted searcher on a Sharza engine that is itself connected outbound to a
+  gtk-gnutella ultrapeer: the query is relayed to gtk and gtk's hit comes back
+  through Sharza. That needs the second hop to be a real servent; it was not
+  attempted in this slice.
+- **Routing state is not persisted, and forwarding is not capped.** Reverse,
+  servent and seen routes live in memory for `seenTTL` (two minutes) and are
+  lost on restart. There is no per-peer forwarding budget, so a busy node relays
+  every query it sees. Whether to cap that is a maintainer call.
+- **A PUSH's own dedup branch has no test.** `forwardPush` drops a repeated
+  descriptor ID, but no test exercises that branch, so it is unverified by
+  mutation. The loop-back guard (route pointing at the sender) is also untested.
+- **Out of scope, unchanged:** pong caching (a maintainer call), Gnutella2
+  (bullet 5), and the default `gnutella_caches`.
 
 ### P4 first slice: ed2k framing only
 
