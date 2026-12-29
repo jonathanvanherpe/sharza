@@ -63,6 +63,35 @@ type peer struct {
 // or a protocol violation is seen, and returns why it stopped. A nil
 // return means the context was cancelled or the peer left cleanly.
 func serveConn(ctx context.Context, pc *peerConn, inbound bool, opts Options, laddr net.Addr) error {
+	p, r, stop := newPeer(ctx, pc, inbound, opts, laddr)
+	defer stop()
+
+	var next io.Reader = r
+	var g2 bool
+	var err error
+	if inbound {
+		next, g2, err = p.accept(r)
+	} else {
+		next, err = p.connect(r)
+	}
+	if err != nil {
+		return err
+	}
+	if c, ok := next.(io.Closer); ok {
+		defer c.Close()
+	}
+	if g2 {
+		pc.g2.Store(true)
+		return newG2Link(p).run(ctx, next)
+	}
+	return p.loop(ctx, next)
+}
+
+// newPeer prepares one connection for the handshake. It returns the peer,
+// the buffered reader the handshake and message loop share, and the stop
+// func that releases the context hook. Closing the connection is how a
+// blocked read is told the context ended.
+func newPeer(ctx context.Context, pc *peerConn, inbound bool, opts Options, laddr net.Addr) (*peer, *bufio.Reader, func() bool) {
 	p := &peer{
 		conn:    pc.conn,
 		pc:      pc,
@@ -75,57 +104,44 @@ func serveConn(ctx context.Context, pc *peerConn, inbound bool, opts Options, la
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetNoDelay(true)
 	}
-	// Closing the connection is how an idle readLoop, blocked in
-	// DecodeHeader, is told the context ended.
-	stopClose := context.AfterFunc(ctx, func() { _ = pc.conn.Close() })
-	defer stopClose()
-
-	r := bufio.NewReader(pc.conn)
-	next := io.Reader(r)
-	var err error
-	if inbound {
-		next, err = p.accept(r)
-	} else {
-		next, err = p.connect(r)
-	}
-	if err != nil {
-		return err
-	}
-	if c, ok := next.(io.Closer); ok {
-		defer c.Close()
-	}
-	return p.loop(ctx, next)
+	stop := context.AfterFunc(ctx, func() { _ = pc.conn.Close() })
+	return p, bufio.NewReader(pc.conn), stop
 }
 
-// accept performs the server side of the 0.6 handshake. It returns the
+// accept performs the server side of the handshake. It returns the
 // reader the message loop must use: the handshake reader itself, or a
-// decoder when the client declared its stream compressed.
-func (p *peer) accept(r io.Reader) (io.Reader, error) {
+// decoder when the client declared its stream compressed. The bool is
+// true for a Gnutella2 TCP link, which runs G2Link rather than the
+// Gnutella message loop.
+func (p *peer) accept(r io.Reader) (io.Reader, bool, error) {
 	if err := p.conn.SetReadDeadline(time.Now().Add(handshakeDeadline)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	hs, err := ReadHandshake(r)
 	if err != nil {
 		p.writeError(400, "Bad Request")
-		return nil, fmt.Errorf("handshake: %w", err)
+		return nil, false, fmt.Errorf("handshake: %w", err)
 	}
 	if !hs.Request {
 		p.writeError(503, "Connect expected")
-		return nil, fmt.Errorf("handshake: got %s where GNUTELLA CONNECT/0.6 was expected", hs.Status())
+		return nil, false, fmt.Errorf("handshake: got %s where GNUTELLA CONNECT/0.6 was expected", hs.Status())
 	}
 	if !supportsVersion(hs.Version) {
 		p.writeError(503, "Unsupported version "+hs.Version)
-		return nil, fmt.Errorf("handshake: unsupported version %s", hs.Version)
+		return nil, false, fmt.Errorf("handshake: unsupported version %s", hs.Version)
 	}
 	p.logf("connect request from %s: version=%s network=%q user-agent=%q remote-ip=%q",
 		p.conn.RemoteAddr(), hs.Version, hs.Network(), hs.UserAgent(), hs.RemoteIP())
+	if hs.WantsG2() {
+		return p.acceptG2(r)
+	}
 
 	if err := p.write(OKReply(
 		Field{"Listen-IP", p.listenIPPort()},
 		Field{"Remote-IP", stripPort(p.conn.RemoteAddr().String())},
 		Field{"User-Agent", version.UserAgent()},
 	)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Step 6: the client confirms the 200 before either side sends
@@ -133,24 +149,58 @@ func (p *peer) accept(r io.Reader) (io.Reader, error) {
 	// one of them declares compression: the declaration covers the
 	// message stream that starts after the confirmation.
 	if err := p.conn.SetReadDeadline(time.Now().Add(handshakeDeadline)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	confirm, err := ReadHandshake(r)
 	if err != nil {
-		return nil, fmt.Errorf("client confirmation: %w", err)
+		return nil, false, fmt.Errorf("client confirmation: %w", err)
 	}
 	if !confirm.IsOK() {
-		return nil, fmt.Errorf("client refused connection: %s", confirm.Status())
+		return nil, false, fmt.Errorf("client refused connection: %s", confirm.Status())
 	}
 	// A client may declare its compressed stream in the CONNECT or in
 	// the confirmation (gtk-gnutella honours both placements), so both
 	// are checked before the loop starts reading messages.
 	if wantsInflate(hs) || wantsInflate(confirm) {
 		p.logf("handshake complete with %s: stream compressed", p.conn.RemoteAddr())
-		return newInflateReader(r), nil
+		return newInflateReader(r), false, nil
 	}
 	p.logf("handshake complete with %s", p.conn.RemoteAddr())
-	return r, nil
+	return r, false, nil
+}
+
+// acceptG2 answers a CONNECT that asks for a Gnutella2 TCP link. It
+// refuses with 406 unless G2TCP is set, so a default daemon behaves as it
+// did before G2 links existed. When enabled it answers 200 naming AppG2 in
+// Accept and Content-Type, then reads the client's confirmation. The
+// returned reader carries the G2 frames that follow.
+func (p *peer) acceptG2(r io.Reader) (io.Reader, bool, error) {
+	if !p.opts.G2TCP {
+		p.writeError(406, "Protocol not acceptable")
+		return nil, false, fmt.Errorf("handshake: %s offered a G2 link and G2 TCP is disabled", p.conn.RemoteAddr())
+	}
+	if err := p.write(OKReply(
+		Field{"Listen-IP", p.listenIPPort()},
+		Field{"Remote-IP", stripPort(p.conn.RemoteAddr().String())},
+		Field{"User-Agent", version.UserAgent()},
+		Field{"X-Hub", "False"},
+		Field{"Accept", AppG2},
+		Field{"Content-Type", AppG2},
+	)); err != nil {
+		return nil, false, err
+	}
+	if err := p.conn.SetReadDeadline(time.Now().Add(handshakeDeadline)); err != nil {
+		return nil, false, err
+	}
+	confirm, err := ReadHandshake(r)
+	if err != nil {
+		return nil, false, fmt.Errorf("g2 client confirmation: %w", err)
+	}
+	if !confirm.IsOK() {
+		return nil, false, fmt.Errorf("g2 client refused link: %s", confirm.Status())
+	}
+	p.logf("g2 link established with %s", p.conn.RemoteAddr())
+	return r, true, nil
 }
 
 // connect performs the client side of the 0.6 handshake. Like accept,
@@ -204,6 +254,45 @@ func (p *peer) connect(r io.Reader) (io.Reader, error) {
 	if compressed {
 		return newInflateReader(r), nil
 	}
+	return r, nil
+}
+
+// connectG2 is the client side of a Gnutella2 TCP link. It asks for the
+// link by naming AppG2 in Accept, as a leaf (X-Hub False, X-Hub-Needed
+// True, the same pair gtk-gnutella sends), and accepts only an answer that
+// agrees to G2 (IsG2Link). It offers no compression: the G2 frames that
+// follow are plain.
+func (p *peer) connectG2(r io.Reader) (io.Reader, error) {
+	if err := p.conn.SetWriteDeadline(time.Now().Add(handshakeDeadline)); err != nil {
+		return nil, err
+	}
+	if err := p.write(ConnectRequest(
+		Field{"Listen-IP", p.listenIPPort()},
+		Field{"Remote-IP", stripPort(p.conn.RemoteAddr().String())},
+		Field{"User-Agent", version.UserAgent()},
+		Field{"X-Hub", "False"},
+		Field{"X-Hub-Needed", "True"},
+		Field{"Accept", AppG2},
+	)); err != nil {
+		return nil, err
+	}
+	if err := p.conn.SetReadDeadline(time.Now().Add(handshakeDeadline)); err != nil {
+		return nil, err
+	}
+	hs, err := ReadHandshake(r)
+	if err != nil {
+		return nil, fmt.Errorf("g2 response: %w", err)
+	}
+	if !hs.IsOK() {
+		return nil, fmt.Errorf("peer refused g2 link: %s", hs.Status())
+	}
+	if !hs.IsG2Link() {
+		return nil, fmt.Errorf("peer answered %s without agreeing to a G2 link", hs.Status())
+	}
+	if err := p.write(OKReply()); err != nil {
+		return nil, err
+	}
+	p.logf("g2 link to %s: version=%s user-agent=%q", p.conn.RemoteAddr(), hs.Version, hs.UserAgent())
 	return r, nil
 }
 

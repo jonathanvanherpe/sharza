@@ -28,6 +28,16 @@ import (
 // 8 KiB lets a verbose vendor header set through while bounding memory.
 const MaxHandshake = 8 << 10
 
+// AppG2 and AppGnutella are the Accept and Content-Type values that pick
+// the protocol of a link. A Gnutella2 TCP link is negotiated by naming
+// AppG2 in Accept (and, in the answer, in Content-Type too); a Gnutella 0.6
+// link names AppGnutella or nothing. Values as gtk-gnutella's nodes.c
+// spells them.
+const (
+	AppG2       = "application/x-gnutella2"
+	AppGnutella = "application/x-gnutella-packets"
+)
+
 // Field is one handshake header line. Names keep their original case;
 // lookups are case-insensitive.
 type Field struct {
@@ -95,6 +105,39 @@ func (h Handshake) RemoteIP() string {
 func (h Handshake) Network() string {
 	v, _ := h.Get("X-Gnutella-Network")
 	return v
+}
+
+// lists reports whether the comma-separated value of the named header
+// names app, compared case-insensitively.
+func (h Handshake) lists(name, app string) bool {
+	v, ok := h.Get(name)
+	if !ok {
+		return false
+	}
+	for _, item := range strings.Split(v, ",") {
+		if strings.EqualFold(strings.TrimSpace(item), app) {
+			return true
+		}
+	}
+	return false
+}
+
+// WantsG2 reports whether a CONNECT asks for a Gnutella2 TCP link: its
+// Accept names AppG2 and does not name AppGnutella. A request that names
+// both is a Gnutella 0.6 link, as gtk-gnutella treats it.
+func (h Handshake) WantsG2() bool {
+	return h.Request && h.lists("Accept", AppG2) && !h.lists("Accept", AppGnutella)
+}
+
+// IsG2Link reports whether an answer agrees to a Gnutella2 TCP link: its
+// Accept or Content-Type names AppG2, and it names no AppGnutella. gtk-
+// gnutella answers an incoming G2 CONNECT with Content-Type only, and an
+// outgoing G2 hello with Accept only, so either header counts.
+func (h Handshake) IsG2Link() bool {
+	if h.Request || (!h.lists("Accept", AppG2) && !h.lists("Content-Type", AppG2)) {
+		return false
+	}
+	return !h.lists("Accept", AppGnutella) && !h.lists("Content-Type", AppGnutella)
 }
 
 // ContentEncoding returns the Content-Encoding header, if any. In the

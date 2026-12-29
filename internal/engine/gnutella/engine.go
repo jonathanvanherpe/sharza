@@ -124,6 +124,12 @@ type Options struct {
 	// callers do not. Inbound QUERYs are forwarded through it.
 	routing *routingTable
 
+	// G2TCP accepts inbound Gnutella2 TCP links, a CONNECT whose Accept
+	// names application/x-gnutella2. Off by default: such a CONNECT is
+	// refused with 406, as it was before G2 links existed. It does not
+	// enable G2 over UDP, and outbound G2 links are made by DialG2 only.
+	G2TCP bool
+
 	// LivePeers returns the engine's live peer connections. Run populates
 	// it; callers do not. Used by peers to forward queries.
 	LivePeers func() []*peerConn
@@ -156,6 +162,9 @@ type peerConn struct {
 	conn net.Conn
 	addr net.Addr
 	mu   sync.Mutex
+	// g2 is set once the handshake has agreed to a Gnutella2 TCP link.
+	// A G2 link carries G2 frames only, so Gnutella forwarding skips it.
+	g2 atomic.Bool
 }
 
 // write sends b to the peer connection, serialising concurrent writers.
@@ -242,6 +251,9 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 		defer e.mu.Unlock()
 		out := make([]*peerConn, 0, len(e.peers))
 		for pc := range e.peers {
+			if pc.g2.Load() {
+				continue
+			}
 			out = append(out, pc)
 		}
 		return out

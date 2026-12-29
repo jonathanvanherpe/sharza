@@ -154,6 +154,38 @@ func TestGTK_Gnutella2Oracle(t *testing.T) {
 	if !ok || ua.Port != gtkG2Port || !ua.IP.IsLoopback() {
 		t.Fatalf("PO came from %v, want loopback:%d", from, gtkG2Port)
 	}
+
+	// The G2 TCP leg, on the same gtk instance: a CONNECT that names
+	// application/x-gnutella2 must be answered as a G2 link, and a /PI on
+	// that link must come back as a /PO from gtk over TCP.
+	// The engine runs with a loopback listener, as the daemon does, so the
+	// CONNECT carries a Listen-IP that gtk-gnutella can parse.
+	eng := New()
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	go func() { _ = eng.Run(runCtx, Options{Listen: "127.0.0.1:0"}) }()
+	select {
+	case <-eng.Ready():
+	case <-time.After(10 * time.Second):
+		t.Fatal("engine did not bind its listener for the G2 TCP leg")
+	}
+	tcpCtx, tcpCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer tcpCancel()
+	link, err := eng.DialG2(tcpCtx, target)
+	if err != nil {
+		t.Fatalf("G2 TCP link to gtk-gnutella on %s: %v\n--- gtk log ---\n%s", target, err, readFileTail(logFile.Name(), 4096))
+	}
+	defer link.Close()
+	tcpPO, err := link.Ping(tcpCtx)
+	if err != nil {
+		t.Fatalf("no /PO from gtk-gnutella over the G2 TCP link: %v\n--- gtk log ---\n%s", err, readFileTail(logFile.Name(), 4096))
+	}
+	if tcpPO.Type != "PO" {
+		t.Fatalf("G2 TCP reply type = %q, want PO", tcpPO.Type)
+	}
+	if ta, ok := link.p.conn.RemoteAddr().(*net.TCPAddr); !ok || ta.Port != gtkG2Port || !ta.IP.IsLoopback() {
+		t.Fatalf("G2 TCP link peer = %v, want loopback:%d", link.p.conn.RemoteAddr(), gtkG2Port)
+	}
 }
 
 // readFileTail returns up to n bytes from the end of path, for failure output.
