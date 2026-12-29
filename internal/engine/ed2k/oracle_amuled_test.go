@@ -109,55 +109,21 @@ func TestAmuledOracle(t *testing.T) {
 	conf = setConfValue(conf, "Port", strconv.Itoa(tcpPort))
 	conf = setConfValue(conf, "UDPPort", strconv.Itoa(udpPort))
 	conf = setConfValue(conf, "ECPort", strconv.Itoa(ecPort))
+	// Bind the peer and EC listeners to loopback only; amuled defaults to all
+	// interfaces.
+	conf = setConfValue(conf, "Address", "127.0.0.1")
+	conf = setConfValue(conf, "ECAddress", "127.0.0.1")
 	if err := os.WriteFile(confPath, []byte(conf), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	amuledAddr := fmt.Sprintf("127.0.0.1:%d", tcpPort)
 
-	// Start amuled.
-	logFile, _ := os.Create(filepath.Join(t.TempDir(), "amuled.log"))
-	cmd := exec.Command(daemonBin, "-c", cfgDir, "-o")
-	cmd.Env = os.Environ()
-	if logFile != nil {
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start amuled: %v", err)
-	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-		if logFile != nil {
-			logFile.Close()
-		}
-	})
-
-	// Wait for the ed2k listener.
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", amuledAddr, 500*time.Millisecond)
-		if err == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(250 * time.Millisecond)
-		if time.Now().After(deadline) {
-			t.Fatalf("amuled did not start listening on %s", amuledAddr)
-		}
-	}
-
-	// Wait for amuled to hash the seeded file.
-	hashDeadline := time.Now().Add(90 * time.Second)
-	for time.Now().Before(hashDeadline) {
-		data, err := os.ReadFile(filepath.Join(cfgDir, "known.met"))
-		if err == nil && len(data) > 5 {
-			break
-		}
-		time.Sleep(1 * time.Second)
+	// amuled only hashes and shares directories listed in shareddir.dat.
+	// Incoming is not shared by default, so list it after the config
+	// generation run (which rewrites shareddir.dat) and before start.
+	if err := os.WriteFile(filepath.Join(cfgDir, "shareddir.dat"), []byte(incomingDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
 	// Compute the ed2k (MD4) file hash.
@@ -167,6 +133,22 @@ func TestAmuledOracle(t *testing.T) {
 	var hash [16]byte
 	copy(hash[:], fileHash)
 
+	// amuled hashes a shared file while it runs but only writes known.met on
+	// clean shutdown. Run it once to hash the seed, stop it with SIGINT, and
+	// require the seed's MD4 to be persisted before serving it.
+	hashRun := startAmuled(t, daemonBin, cfgDir, amuledAddr)
+	stopAmuled(t, hashRun)
+	knownMet, err := os.ReadFile(filepath.Join(cfgDir, "known.met"))
+	if err != nil {
+		t.Fatalf("read known.met after hashing run: %v", err)
+	}
+	if !bytes.Contains(knownMet, hash[:]) {
+		t.Fatalf("amuled did not persist seed MD4 %x to known.met", hash)
+	}
+
+	// Serve the seed from a fresh amuled instance.
+	startAmuled(t, daemonBin, cfgDir, amuledAddr)
+
 	// Run a Sharza Engine against amuled.
 	eng := New()
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
@@ -175,8 +157,10 @@ func TestAmuledOracle(t *testing.T) {
 	defer engCancel()
 	errCh := make(chan error, 1)
 	go func() {
+		// amuled is a peer here, not an ed2k server: dialling it as one sends
+		// a login frame it treats as a hello and that poisons the peer session.
 		errCh <- eng.Run(engCtx, Options{
-			Servers: []string{amuledAddr},
+			Servers: nil,
 			Logf:    t.Logf,
 		})
 	}()
@@ -189,6 +173,9 @@ func TestAmuledOracle(t *testing.T) {
 	// Download the seeded file from amuled.
 	buf := &bytes.Buffer{}
 	downloader := eng.Downloader(amuledAddr, hash)
+	// amuled drops the connection on a request past end of file, so the
+	// range must be bounded by the size the test seeded.
+	downloader.Size = uint64(len(seedContent))
 	pi, ans, _, n, err := downloader.Fetch(ctx, buf)
 	if err != nil {
 		t.Fatalf("download from amuled: %v", err)
@@ -211,6 +198,60 @@ func TestAmuledOracle(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Error("engine did not stop")
+	}
+}
+
+// startAmuled launches amuled on cfgDir and waits for its ed2k listener on
+// addr. It is stopped by the test cleanup unless stopAmuled ran first.
+func startAmuled(t *testing.T, bin, cfgDir, addr string) *exec.Cmd {
+	t.Helper()
+	logFile, err := os.Create(filepath.Join(t.TempDir(), "amuled.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "-c", cfgDir, "-o")
+	cmd.Env = os.Environ()
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start amuled: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		logFile.Close()
+	})
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return cmd
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("amuled did not start listening on %s", addr)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// stopAmuled asks amuled to shut down cleanly (SIGINT) and waits for it to
+// exit, so that known.met is written.
+func stopAmuled(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal amuled: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("amuled did not exit within 30s of SIGINT")
 	}
 }
 

@@ -74,6 +74,86 @@ or hit that Sharza could be checked against. **P1 bullet 5 is not ticked.**
 - Both FAILs also reproduce on a clean worktree of HEAD (`1ca46c2`) with no
   change applied, so neither comes from this change.
 
+### P4 amuled oracle passes on loopback, after two wire fixes and four harness fixes (2026-12-29)
+
+`TestAmuledOracle` runs against a real `amuled` (amule-daemon 1:2.3.3, aMuleD
+2.3.3) and **passes**: 60 bytes were downloaded and matched the seed byte for
+byte. It is not skipped. Five plain runs and two `-race` runs were green. The
+binary was extracted without root under `/tmp/opencode/amule/root` with
+`apt-get download` and `dpkg-deb -x`. Its libraries came from the same route
+(`libcrypto++8t64`, `libupnp17t64`, `libixml11t64`, `libwxbase3.2-1t64`), and
+the run needs `LD_LIBRARY_PATH` pointed at them. Nothing was installed system
+wide and nothing was vendored.
+
+Run it with:
+
+```sh
+export LD_LIBRARY_PATH=$(find /tmp/opencode/amule/root -name '*.so*' -printf '%h\n' | sort -u | paste -sd:)
+AMULED_BIN=/tmp/opencode/amule/root/usr/bin/amuled ~/sdk/go/bin/go test ./internal/engine/ed2k -run TestAmuledOracle -v -count=1
+```
+
+**Wire mismatches, all in ed2k, each found by the oracle:**
+
+1. **The C2C `OP_HELLO` had no server IP and port trailer.** The eD2K hello ends
+   with 6 bytes of server IP and port. amuled closes the connection on a hello
+   that stops after the tag list. `dialPeerConn` now appends six zero bytes, and
+   `DecodeHello` accepts exactly that trailer (any other trailing length is still
+   rejected). Test: `TestDecodeHelloServerTrailer` (`hello_test.go`).
+2. **`OP_REQUESTPARTS` asked for `[offset, offset+1 MiB)` whatever the file
+   size.** The comment on `downloadChunkSize` assumed the peer clamps the range.
+   amuled does not. It answers `end=60` on a 60-byte file and silently closes the
+   connection on `end=184320`. A new optional `Downloader.Size` clamps the range
+   and ends the transfer at end of file. Size 0 keeps the old, unbounded
+   behaviour. Test: `TestDownloadClampsRangeToFileSize` (a fake peer drops the
+   connection on an over-long range, as amuled does).
+
+**Harness assumptions that did not hold for 2.3.3** (`oracle_amuled_test.go`):
+
+3. amuled does not share `IncomingDir` unless `shareddir.dat` lists it. The test
+   now writes it, after the config-generation run that rewrites that file.
+4. amuled hashes a shared file while it runs, but writes `known.met` only on a
+   clean shutdown. The old wait for `known.met` to exceed 5 bytes therefore never
+   succeeded and always burned 90 s. The test now starts amuled once, stops it
+   with SIGINT, and requires the seed's MD4 to be in `known.met`. Otherwise it
+   fails. Then it starts the serving instance. The startup helper `startAmuled`
+   and `stopAmuled` replace the inline start.
+5. `Options.Servers: []string{amuledAddr}` made Sharza dial amuled as an ed2k
+   **server**. The login frame (`0x01`) reads as a hello and corrupts the peer
+   session, so the test now passes `Servers: nil`. amuled is a peer here.
+6. amuled listens on `0.0.0.0` by default. The test sets `Address` and
+   `ECAddress` to `127.0.0.1`, so both listeners are loopback-only (checked with
+   `ss -ltn`). `ConnectToED2K=0` and `ConnectToKad=0` were already set.
+
+**Mutation checks.** Each was red, then reverted, and the reverts were checked
+with `grep`:
+
+- Clamp disabled: `TestDownloadClampsRangeToFileSize` fails with `EOF`.
+- Outbound hello trailer removed: the oracle fails with `download from amuled: EOF`.
+- One byte of the seed corrupted after amuled starts serving it: the oracle fails
+  with `downloaded bytes do not match seed` at 1.85 s. The failure is the byte
+  comparison, not the 180 s context deadline, because amuled answers at once.
+  That is a red, not a skip. The brief asked for a failure "at its deadline", so
+  this is the closest honest reading.
+
+**Verification run on this tree:** `go build ./...` ok; `CGO_ENABLED=0 go build
+./...` ok; `go vet ./...` ok; `go test ./...` ok; `go test -race ./...` ok;
+`go list -deps ./cmd/sharzad` has no cgo; SPDX check clean on every `.go` file;
+the `-run xxxNONExxx` canary reports real test names. `gofmt -l` still lists the
+ed2k package, but the only hunks in touched files were already there at HEAD, and
+every line this change added is gofmt-clean.
+
+**Inbound effect of the hello change.** `DecodeHello` is also used on inbound
+`OP_HELLO` (`serveraccept.go`, `serverpeer.go`, `servertransfer.go`,
+`serverfilerequest.go`). Real clients send the trailer too, so inbound hellos
+from them are now accepted where they used to be rejected. Nothing here tests an
+inbound real client.
+
+**Evidence level and what it does not cover.** amuled 2.3.3 only, loopback only,
+one single-part 60-byte file, no queue ranking (amuled grants the upload slot at
+once), no obfuscation, no server login, no Kad. The netns variant
+(`TestAmuledNetnsOracle`) was not touched. It needs root and is a human gate.
+**P4 is not ticked. `docs/ROADMAP.md` was not touched.**
+
 ### Gnutella2 KHL fetch: fragmented KHLA is joined (2026-12-29)
 
 `fetchKHLHosts` (`khl.go`) no longer calls the stateless `decodeG2UDPFrame`. It
@@ -1025,6 +1105,42 @@ differential test later:
   narrow the set. This is the one most likely to need revisiting.
 
 ## Open questions (this cycle)
+
+### P4 amuled oracle: the verified download path still asks past end of file
+
+`DownloadVerified` and `FetchVerified` (`downloadverify.go`, `download.go`) use
+`PartMet` for verification but do not pass its size into the new `Downloader.Size`
+clamp. A verified download from amuled still sends an over-long
+`OP_REQUESTPARTS` and gets dropped. The file size is available there through
+`PartMet`. Threading it through was left out to keep this change to the single
+oracle path. The maintainer should decide whether the verified path needs the
+same clamp before the daemon wires it up.
+
+### P4 amuled oracle: where an unverified `Fetch` gets its size
+
+A bare `Downloader.Fetch` has no file size, so it still requests a 1 MiB range.
+Against amuled, or any peer that drops an over-long range, that fetch fails. The
+size must come from `.part.met`, a search result or a caller. Deciding which is
+the job-layer decision. The oracle sets `Size` explicitly.
+
+### P4 amuled oracle: hashing relies on a clean shutdown
+
+amuled writes `known.met` only on clean shutdown, so the oracle's hash step
+depends on SIGINT exiting cleanly. If a future amuled changes that, the MD4
+persistence check fails loudly. It does not skip. Whether to replace the step
+with a `known.met` written by the test is left open.
+
+### P4 amuled oracle: the server dial path is not exercised against amuled
+
+amuled is a peer, so `eng.Run` with `Servers: nil` never logs in to a server. The
+login path has no oracle. The server path is covered only by the scripted tests
+in `serverconn_test.go`.
+
+### P4 amuled oracle: `LD_LIBRARY_PATH` is set by the caller
+
+The extracted amuled needs its t64 shared libraries on `LD_LIBRARY_PATH`. The test
+does not set it, so an operator running the oracle must export it (see the
+resolved entry above). Whether the harness should do that is left open.
 
 ### P5 cross-network swarm controller (first slice)
 Added `internal/swarm` with `Swarm` wrapping `*blockstore.BlockStore` and `*scheduler.Scheduler`, tracking participating networks, with `Lease(network, n)`, `Complete(network, block, data)` (store bytes, mark verified for that network, release lease), `IsComplete`, `Unverified`, `VerifiedCount`, `Block`, constructors and aliases. `scheduler.Scheduler` gained a read-only `BlockMap()` accessor. Out of scope per brief: engine adapters/wiring, daemon/RPC/store/config integration, persistence, real transfers, obfuscation/AICH, Level 2 scheduling, source matching beyond `internal/sourcematch`. Open: production lease duration and expiry trigger convention for the wrapped scheduler (unchanged from prior slice); whether `IsComplete` should default to any-network or a designated primary network once engines wire in.

@@ -99,6 +99,14 @@ func (h Hello) tags() []Tag {
 	return h.TagSet
 }
 
+// helloServerTrailerLen is the size of the server IP and port that close a
+// C2C OP_HELLO payload after the tag list.
+const helloServerTrailerLen = 4 + 2
+
+// helloServerTrailer is the zero server IP and port sent by this client,
+// which is not connected to a server when it dials a peer.
+var helloServerTrailer = [helloServerTrailerLen]byte{}
+
 // Marshal encodes a Hello payload.
 func (h Hello) Marshal() []byte {
 	hash := h.hashBytes()
@@ -182,7 +190,10 @@ func DecodeHello(b []byte) (Hello, error) {
 		tags = append(tags, tag)
 		off += consumed
 	}
-	if off != len(b) {
+	// A C2C hello ends with the sender's server IP (4) and port (2). eMule
+	// and amuled send it and drop a hello that omits it, so accept exactly
+	// that trailer and nothing else.
+	if rest := len(b) - off; rest != 0 && rest != helloServerTrailerLen {
 		return Hello{}, fmt.Errorf("%w: %w", ErrHello, ErrFrameTrailing)
 	}
 	h.Tags = tags

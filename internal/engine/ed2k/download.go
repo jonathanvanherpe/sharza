@@ -32,6 +32,10 @@ type Downloader struct {
 	PM PartMet
 	// Engine supplies identity for the handshake. Nil selects New().
 	Engine *Engine
+	// Size, when non-zero, is the file size in bytes. Requests are clamped to
+	// it: amuled drops the connection on a range that runs past end of file.
+	// Zero leaves the requested range unbounded.
+	Size uint64
 }
 
 // NewDownloader returns a Downloader for one file.
@@ -61,7 +65,7 @@ func (d *Downloader) Fetch(ctx context.Context, dst ...any) (PeerInfo, FileReqAn
 	if eng == nil {
 		eng = New()
 	}
-	return eng.DialDownload(ctx, d.Target, d.Hash, d.Dst)
+	return eng.dialDownloadSized(ctx, d.Target, d.Hash, d.Dst, d.Size)
 }
 
 // Run is an alias for Download.
@@ -121,8 +125,16 @@ func (d *Downloader) DoVerified(ctx context.Context, dst ...any) (PeerInfo, File
 // connection, sends OP_FILEREQUEST, waits for OP_FILEREQANSWER /
 // OP_FILENOTFOUND, then repeatedly builds OP_REQUESTPARTS for the next
 // missing byte range, sends it, reads OP_SENDINGPART, and copies Data into
-// dst, stopping when the peer reports no more data.
+// dst, stopping when the peer reports no more data. The file size is unknown
+// here, so requested ranges are not bounded.
 func (e *Engine) dialDownloadConn(ctx context.Context, conn net.Conn, hash [16]byte, dst any) (PeerInfo, FileReqAnswer, QueueResult, int, error) {
+	return e.dialDownloadConnSized(ctx, conn, hash, dst, 0)
+}
+
+// dialDownloadConnSized is dialDownloadConn with a known file size. A non-zero
+// size clamps each OP_REQUESTPARTS range to the file and ends the transfer at
+// end of file instead of requesting past it.
+func (e *Engine) dialDownloadConnSized(ctx context.Context, conn net.Conn, hash [16]byte, dst any, size uint64) (PeerInfo, FileReqAnswer, QueueResult, int, error) {
 	if conn == nil {
 		return PeerInfo{}, FileReqAnswer{}, QueueResult{}, 0, fmt.Errorf("ed2k: nil connection")
 	}
@@ -301,10 +313,16 @@ func (e *Engine) dialDownloadConn(ctx context.Context, conn net.Conn, hash [16]b
 		if err := ctx.Err(); err != nil {
 			return pi, ans, qres, total, err
 		}
+		if size > 0 && uint64(offset) >= size {
+			return pi, ans, qres, total, nil
+		}
 
 		end := offset + downloadChunkSize
 		if end < offset {
 			end = ^uint32(0)
+		}
+		if size > 0 && uint64(end) > size {
+			end = uint32(size)
 		}
 
 		rp := RequestParts{
@@ -416,6 +434,11 @@ func (e *Engine) dialDownloadConn(ctx context.Context, conn net.Conn, hash [16]b
 // handshake, file request, and download loop, returning peer identity, file
 // availability and the number of bytes written to dst.
 func (e *Engine) DialDownload(ctx context.Context, target any, hash any, dst any) (PeerInfo, FileReqAnswer, QueueResult, int, error) {
+	return e.dialDownloadSized(ctx, target, hash, dst, 0)
+}
+
+// dialDownloadSized is DialDownload with a known file size (0 = unknown).
+func (e *Engine) dialDownloadSized(ctx context.Context, target any, hash any, dst any, size uint64) (PeerInfo, FileReqAnswer, QueueResult, int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -429,7 +452,7 @@ func (e *Engine) DialDownload(ctx context.Context, target any, hash any, dst any
 	h := fileRequestHash(hash)
 
 	if c, ok := target.(net.Conn); ok {
-		return e.dialDownloadConn(ctx, c, h, dst)
+		return e.dialDownloadConnSized(ctx, c, h, dst, size)
 	}
 	if s, ok := target.(string); ok {
 		timeout := dialTimeoutFor(ctx)
@@ -438,7 +461,7 @@ func (e *Engine) DialDownload(ctx context.Context, target any, hash any, dst any
 			return PeerInfo{}, FileReqAnswer{}, QueueResult{}, 0, err
 		}
 		defer conn.Close()
-		return e.dialDownloadConn(ctx, conn, h, dst)
+		return e.dialDownloadConnSized(ctx, conn, h, dst, size)
 	}
 	if st, ok := target.(fmt.Stringer); ok {
 		timeout := dialTimeoutFor(ctx)
@@ -447,7 +470,7 @@ func (e *Engine) DialDownload(ctx context.Context, target any, hash any, dst any
 			return PeerInfo{}, FileReqAnswer{}, QueueResult{}, 0, err
 		}
 		defer conn.Close()
-		return e.dialDownloadConn(ctx, conn, h, dst)
+		return e.dialDownloadConnSized(ctx, conn, h, dst, size)
 	}
 	return PeerInfo{}, FileReqAnswer{}, QueueResult{}, 0, fmt.Errorf("ed2k: invalid target %T", target)
 }
