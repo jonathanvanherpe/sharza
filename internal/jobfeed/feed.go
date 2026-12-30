@@ -94,7 +94,9 @@ type Config struct {
 	DownloadDir string
 
 	// Interval is the job-list poll period and the wait between searches.
-	// Zero means DefaultInterval.
+	// Zero means DefaultInterval. The g2 worker sets it from the
+	// SHARZA_JOBFEED_INTERVAL environment variable, which the lifecycle
+	// oracle uses; production leaves that unset.
 	Interval time.Duration
 
 	// Logf receives feed log lines. Nil logs to stderr.

@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -211,9 +212,32 @@ func runWorkerRole(ctx context.Context, r role.Role, cfg *config.Config) error {
 func runJobFeed(ctx context.Context, cfg *config.Config, eng *gnutella.Engine) {
 	ctl := jobfeed.NewRPCControl(cfg.SocketPath)
 	defer ctl.Close()
-	if err := jobfeed.Run(ctx, ctl, eng, jobfeed.Config{DownloadDir: cfg.DownloadDir}); err != nil {
+	jc := jobfeed.Config{DownloadDir: cfg.DownloadDir, Interval: jobFeedInterval()}
+	if err := jobfeed.Run(ctx, ctl, eng, jc); err != nil {
 		fmt.Fprintf(os.Stderr, "sharzad: job feed: %v\n", err)
 	}
+}
+
+// jobFeedIntervalEnv overrides the job feed's poll interval. The lifecycle
+// oracle sets it so a pause is seen within one short poll rather than one
+// 30 s poll. Production leaves it unset and gets jobfeed.DefaultInterval.
+const jobFeedIntervalEnv = "SHARZA_JOBFEED_INTERVAL"
+
+// jobFeedInterval returns the override from jobFeedIntervalEnv, or zero for
+// the default. A value that is not a positive duration is logged and ignored,
+// so a typo cannot turn the feed into a busy loop.
+func jobFeedInterval() time.Duration {
+	v := strings.TrimSpace(os.Getenv(jobFeedIntervalEnv))
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		fmt.Fprintf(os.Stderr, "sharzad: ignoring %s=%q: want a positive duration\n", jobFeedIntervalEnv, v)
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "sharzad: job feed poll interval %s (from %s)\n", d, jobFeedIntervalEnv)
+	return d
 }
 
 func awaitSupervisor(ctx context.Context, cfg *config.Config) error {

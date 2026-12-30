@@ -11,9 +11,10 @@ package supervisor
 //
 // The ultrapeer caps its HTTP upload rate, so a 64 KiB transfer lasts long
 // enough to be paused part way through. Without the cap, loopback finishes
-// before a pause can land. The job feed polls the job list every 30 s, so pause,
-// resume and remove are each seen on the next poll. The waits below allow for
-// that.
+// before a pause can land. The daemon's job feed polls every
+// lifecyclePollInterval (set through SHARZA_JOBFEED_INTERVAL, not the 30 s
+// production default), so pause, resume and remove are each seen on the next
+// poll. The waits below allow for that.
 //
 // It skips loudly unless GTK_GNUTELLA_BIN points at an executable gtk-gnutella
 // binary. A skip is not a pass.
@@ -39,11 +40,19 @@ const (
 	// destination with the first.
 	removeFileName = "sharzajob-remove.bin"
 
-	// gtkUploadBytesPerSec throttles gtk's HTTP upload. At 1 KiB/s the 64 KiB
-	// file takes about a minute, which is long enough to pause and still
-	// comfortably longer than one feed poll.
-	gtkUploadBytesPerSec = 1024
-	gtkUploadThrottleCfg = "bandwidth_output_limit = TRUE\noutput_bandwidth = 1024\n"
+	// gtkUploadBytesPerSec throttles gtk's HTTP upload. gtk sends a whole
+	// file in one 200 only while 20 s of output (the TX_DURATION cap in
+	// uploads.c) covers it, so 64 KiB needs at least 3277 B/s. At 1 KiB/s gtk
+	// chunks the reply to 16 KiB and the downloader cannot follow that. At
+	// 4 KiB/s the 64 KiB file takes about 16 s, long enough to pause mid
+	// transfer with a 1 s feed poll.
+	gtkUploadBytesPerSec = 4096
+	gtkUploadThrottleCfg = "bandwidth_output_limit = TRUE\noutput_bandwidth = 4096\n"
+
+	// lifecyclePollInterval is the feed poll the daemon uses under this
+	// oracle, through SHARZA_JOBFEED_INTERVAL. A pause or remove is seen
+	// within one interval, so the transfer stops well before it completes.
+	lifecyclePollInterval = "1s"
 
 	// stableWindow is how long a partial file must stop growing before the
 	// transfer counts as stopped. It is well over one throttled second of
@@ -146,6 +155,10 @@ func TestGTK_GnutellaJobLifecycle(t *testing.T) {
 	})
 	t.Logf("gtk-gnutella pid %d throttled to %d bytes/s upload", gtkPID, gtkUploadBytesPerSec)
 
+	// The supervisor inherits this environment, and so does the g2 worker it
+	// spawns, so the worker's feed polls every lifecyclePollInterval.
+	t.Setenv("SHARZA_JOBFEED_INTERVAL", lifecyclePollInterval)
+
 	sock, dlDir := startGnutellaSupervisor(t)
 	lifePartial := filepath.Join(dlDir, lifecycleFileName)
 	removePartial := filepath.Join(dlDir, removeFileName)
@@ -173,7 +186,8 @@ func TestGTK_GnutellaJobLifecycle(t *testing.T) {
 		n := fileSizeLifecycle(t, lifePartial)
 		return n > 0 && n < size
 	})
-	var paused JobView
+	t.Logf("pausing with %d of %d bytes on disk", fileSizeLifecycle(t, lifePartial), size)
+	var paused JobReply
 	if err := socketCall(t, sock, rpc.MethodJobsPause, jobIDParams{ID: id}, &paused); err != nil {
 		t.Fatalf("pause: %v", err)
 	}

@@ -6,6 +6,55 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 job lifecycle against gtk-gnutella: gate not passed, pause is still a race (2026-12-30)
+
+The lifecycle oracle is **still red**. `docs/ROADMAP.md` is not ticked and no pass is claimed.
+The brief's stop condition applies: the oracle cannot pause mid-transfer deterministically.
+There is no skip.
+
+What changed, and why each change is kept:
+- **Feed poll knob** (`cmd/sharzad/main.go`, `runJobFeed`): `SHARZA_JOBFEED_INTERVAL` (a Go
+  duration) sets `jobfeed.Config.Interval`. Unset keeps the 30 s default. An invalid value is
+  logged and ignored. The supervisor passes its environment to the g2 worker, so the test sets
+  it with `t.Setenv`. `Config.Interval` is documented as the source of this knob.
+- **Throttle** (`oracle_gtkgnutella_job_lifecycle_test.go`): 1024 B/s was replaced by 4096 B/s.
+  The 1 KiB/s run confirmed the handoff: gtk replied with a 16 KiB chunk (`Content-Length
+  16384`), `Downloader` refused it as `size mismatch`, and the job went `failed` before any
+  pause. gtk's `uploads.c` caps a response at `TX_DURATION (20 s) × bw` for follow-up requests,
+  but the first request is uncapped at `TX_FIRST_CHUNK` (512 KiB). The throttle needs `bw ≥
+  3277 B/s` for a whole-file reply, so 4096 was chosen.
+- **Pause reply decode** (test): the pause reply was decoded into `JobView`, but the wire shape
+  is `JobReply{job}`. The empty `State` made the oracle fail on the wrong field, not on the
+  engine. The assertion is unchanged.
+
+What the runs showed, with the timings measured:
+- With the whole-file reply, gtk stalls about 7 s before the first body byte. It then writes the
+  whole body in one burst, inside about 200 ms. The file is 0 bytes, then the full size. It does
+  not trickle at 4096 B/s. A 512 KiB file at 40 KiB/s showed the same stall and burst.
+- So the pause lands at the burst, by chance. Run 3 paused at 64956 of 65536 bytes. The
+  feed's `completed` report was then refused (`job is paused`), so the report guard held. The
+  oracle still fails, because the assertion requires a partial file that stops mid-transfer.
+- `download.go` was **not changed**. The brief allowed the `truncateTo(f, start)` fix only if
+  the oracle showed the defect. Pause never hit a cancelled body read with bytes on disk, so the
+  oracle did not show it. The defect is still present on the cancel path. It is not confirmed
+  by a run.
+- Mutation checks were **not run**. The lifecycle test is already red for a reason that does not
+  depend on the mutations, so a "goes red" result would show nothing. The brief's mutation
+  criterion needs a green baseline first.
+
+Regression, on this tree with `GTK_GNUTELLA_BIN` set (all `--- PASS`, none SKIP):
+`TestGTK_GnutellaOracle`, `TestGTK_GnutellaForwardOracle`, `TestGTK_GnutellaPushOracle`,
+`TestGTK_GnutellaBrowseOracle`, `TestGTK_GnutellaJob` (73 s, default 30 s poll).
+
+Gate: `go build ./...` ok; `go vet ./...` ok; `go test -race -count=1 ./...` exit 0 across all
+packages; `go test -run xxxNONExxx ./...` canary ok; `CGO_ENABLED=0 go build ./...` ok;
+`CGO_ENABLED=0 go list -deps ./cmd/sharzad` shows no cgo; SPDX on all 190 `.go` files. The
+gofmt list is non-empty, but only in files this slice did not touch.
+
+Next step, a maintainer decision (see Open questions below): gtk's burst delivery means a
+pause needs either a gtk behaviour that trickles the body, or a servent that trickles it. The
+scripted-servent option (handoff option 3) already covers pause in the feed unit tests.
+
 ### P1 explicit unverified job: Transfers panel screenshot, second run (2026-12-30)
 
 Browser evidence for the UI clause of the P1 unverified-job bullet, run from `main` with no code
@@ -946,6 +995,11 @@ What the first run showed:
   20 s, which is inside the feed's 30 s poll (`DefaultInterval`, not configurable
   in the worker). The pause would race the download's end, so it is not
   deterministic.
+
+**Update 2026-12-30 (later run):** options 2 and the throttle are now taken; see the
+"gate not passed" entry above. The poll knob is in, and the throttle gives a whole-file
+reply. The pause is still not deterministic, because gtk delivers the body in one burst. The
+original options follow, unchanged.
 
 Options, none taken, each a maintainer decision:
 1. Teach `Downloader` to follow gtk's chunked responses: a follow-up `Range` on the
