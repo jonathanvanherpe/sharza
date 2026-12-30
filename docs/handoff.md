@@ -1484,6 +1484,29 @@ differential test later:
 
 ## Open questions (this cycle)
 
+### P1 Gnutella download: pause keeps the partial file (2026-12-31)
+
+Resolved in code. `FetchWithClient` no longer calls `truncateTo` when a body read fails
+part-way (cancelled by pause or remove, or a dropped connection). The bytes written so far
+are kept, and a later `Fetch` resumes from that offset. `truncateTo` stays on the size-mismatch
+paths, where a refused body must not persist. The new `download_pause_test.go` uses a
+trickling scripted servent (no gtk) and cancels mid-body. The mutation check puts
+`truncateTo` back and the test goes red (`partial file is 0 bytes after cancel`); the
+restored file is byte-identical by SHA-256.
+
+Still open, deliberately left alone:
+- **The lifecycle oracle is still red.** Its burst-timing problem (gtk writes the whole body in
+  one burst after a stall) is unchanged. This fix makes a mid-body pause keep bytes. It does
+  not make gtk pause mid-body.
+- **Retry or backoff for a failed job** is still a maintainer decision. A body error now
+  leaves a resumable prefix, and the feed still calls `fail` on any non-cancel error.
+- **`FetchViaPush` shares the 2 s direct-fetch deadline.** A direct body cut by that deadline
+  now keeps its bytes, and the push path resumes them with a Range request. That path has no
+  test yet.
+- **A clean early EOF is still a size mismatch and still truncates.** A peer that closes
+  without an error and sends fewer bytes than declared is refused. A closed connection with no
+  error is not told apart from a corrupt body.
+
 ### P1 job feed: a daemon job takes about 74 s to complete
 
 `TestGTK_GnutellaJob` took 74 s, against about 1 s for the in-process feed test. The
