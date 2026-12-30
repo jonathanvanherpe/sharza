@@ -126,6 +126,9 @@ func (qh QueryHit) Source() string {
 // X-Gnutella-Content-Length) and the actual body length are verified
 // against it. A transfer that is longer or shorter than declared is
 // refused and the destination is restored to the offset it started at.
+// A body read that fails part-way (cancelled by pause or remove, or a
+// dropped connection) keeps the bytes already written, so the partial
+// file is a resumable prefix.
 // Fetch downloads the hit into dir, as documented on Fetch. It is a
 // convenience over FetchWithClient with a nil client.
 func (d *Downloader) Fetch(ctx context.Context, dir string) (DownloadResult, error) {
@@ -266,7 +269,11 @@ func (d *Downloader) FetchWithClient(ctx context.Context, dir string, client *ht
 	want := size - start
 	n, err := io.Copy(f, io.LimitReader(resp.Body, want+1))
 	if err != nil {
-		truncateTo(f, start)
+		// A read cut short by cancellation (pause or remove) or a broken
+		// connection is not a corrupt transfer. The bytes already written
+		// are a valid prefix of the file, and keeping them is what lets a
+		// later Fetch resume at that offset. Truncating here would discard
+		// exactly the progress a pause is meant to keep.
 		return DownloadResult{}, fmt.Errorf("gnutella: download %s: %w", rawURL, err)
 	}
 	if n != want {
