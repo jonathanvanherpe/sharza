@@ -54,6 +54,14 @@ func gtkJobContent(n int) []byte {
 // from here because its helpers are test-only to that package.
 func startGTKUltrapeer(t *testing.T, bin, name string, content []byte) (addr string, pid int) {
 	t.Helper()
+	return startGTKSharer(t, bin, "", map[string][]byte{name: content})
+}
+
+// startGTKSharer is startGTKUltrapeer for any number of shared files, with
+// extraCfg appended to the gtk config (for example an upload throttle). Each
+// name maps to its content.
+func startGTKSharer(t *testing.T, bin, extraCfg string, files map[string][]byte) (addr string, pid int) {
+	t.Helper()
 	port := freePort(t)
 
 	// Isolated config and share dirs, so the oracle never touches the swarm.
@@ -62,14 +70,16 @@ func startGTKUltrapeer(t *testing.T, bin, name string, content []byte) (addr str
 	if err := os.MkdirAll(shareDir, 0o755); err != nil {
 		t.Fatalf("mkdir share dir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(shareDir, name), content, 0o644); err != nil {
-		t.Fatalf("write seed file: %v", err)
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(shareDir, name), content, 0o644); err != nil {
+			t.Fatalf("write seed file: %v", err)
+		}
 	}
 
 	// Loopback only, no bootstrap (stop_host_get), advertised address forced to
 	// loopback so the hit points back at this host. configured_peermode 2 makes
 	// it an ultrapeer: gtk refuses a leaf peer in its default mode.
-	cfg := fmt.Sprintf("listen_port = %d\nshared_dirs = %q\nonline_mode = TRUE\nstop_host_get = TRUE\nconfigured_peermode = 2\ncurrent_peermode = 2\nforce_local_ip = TRUE\nforced_local_ip = \"127.0.0.1\"\n", port, shareDir)
+	cfg := fmt.Sprintf("listen_port = %d\nshared_dirs = %q\nonline_mode = TRUE\nstop_host_get = TRUE\nconfigured_peermode = 2\ncurrent_peermode = 2\nforce_local_ip = TRUE\nforced_local_ip = \"127.0.0.1\"\n", port, shareDir) + extraCfg
 	if err := os.WriteFile(filepath.Join(configDir, "config_gnet"), []byte(cfg), 0o644); err != nil {
 		t.Fatalf("write gtk config: %v", err)
 	}
@@ -114,7 +124,7 @@ func startGTKUltrapeer(t *testing.T, bin, name string, content []byte) (addr str
 	}
 	// The library scan indexes the seeded file after the listener is up.
 	time.Sleep(5 * time.Second)
-	t.Logf("gtk-gnutella pid %d listening on %s, sharing %s (%d bytes)", cmd.Process.Pid, addr, name, len(content))
+	t.Logf("gtk-gnutella pid %d listening on %s, sharing %d file(s)", cmd.Process.Pid, addr, len(files))
 	return addr, cmd.Process.Pid
 }
 
