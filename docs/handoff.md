@@ -6,6 +6,46 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 explicit unverified job: live run of the Transfers panel (2026-12-30)
+
+A live check of the unverified state, not a string match. No file under `internal/`
+or `cmd/` changed. Logs and screenshots are in `/tmp/opencode/unverified-run/`, outside
+the repo.
+
+What ran:
+- `sharzad` built from `main`, one worker (`worker_roles: ["g2"]`), so no BitTorrent or
+  eD2K worker. `gnutella_enabled`, with one peer `127.0.0.1:16399`. Web UI on
+  `127.0.0.1:16347`. Ports are loopback only.
+- The peer was a scripted servent (`servent.py`), not gtk-gnutella. gtk-gnutella is not
+  installed on this host (only the source and a `.deb` in `sharza-references`). The
+  servent completed the CONNECT/0.6 handshake with the daemon (`connected to ...
+  user-agent="scripted-seed/0.1"`). It serves no files and no searches.
+- One job added by `sharza-ctl add gnutella://127.0.0.1:16399/seed-file-1`. The CLI printed
+  the unverified note.
+
+What it showed:
+- `sharza-ctl jobs`: state `queued`, verified `unverified`, `0/0`.
+- `GET /api/jobs`: `"verified": false, "verification": "unverified"`. It matches the CLI.
+- Browser: the Transfers row shows the `unverified` badge, and the note reads "this job has no
+  verifiable source (Gnutella has no content hash), so its blocks are not trusted as verified."
+  Screenshot: `transfers-panel.png`. The DOM check is `browser-check.json`. No console
+  errors.
+- The job stayed `queued` after the handshake. The g2 engine takes only its peer and
+  cache settings, not store jobs, so the job is not fed to the swarm. That matches the
+  mixed-job open question below; this run does not close it.
+
+Evidence level, stated plainly: this **is a browser run** (headless Chrome driven by Playwright,
+in a throwaway profile), against the live daemon. It is **not** a run in the Firefox MCP. The
+Firefox MCP could not attach: the running Firefox was started without the Marionette and
+remote-debugging flags, and restarting it would have closed the user's browser session. Nothing
+was restarted. The served-HTML string test is now backed by a rendered-DOM check. It is still one
+Gnutella-only job against a scripted peer, not an oracle run.
+
+Named tests re-run and PASS: `TestShellShowsUnverifiedBadgeAndExplanation`,
+`TestJobsEndpointCarriesVerification` (web), and
+`TestGnutellaOnlyContributionUnverifiedWhenVerifiableSourceExists` (swarm). The ROADMAP
+bullet is not ticked, per the brief.
+
 ### P1 explicit unverified job: verified by test and mutation (2026-12-30)
 
 The brief asked for verification, not new code. The three halves already on
@@ -764,6 +804,20 @@ Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
 They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
+
+### Firefox MCP needs a Marionette-enabled Firefox for the live UI check (2026-12-30)
+
+The running snap Firefox has no Marionette listener on 2828, so the Firefox MCP cannot attach to
+the default profile. The brief said to use that MCP. Relaunching through
+`firefox-mcp-restart.sh` would close the user's browser, so the run used headless Chrome instead
+(see the live-run entry above). Decision for the maintainer: whether to relaunch Firefox with the
+flags at a time that suits the user, or accept a Chrome/Playwright run as the standing UI check.
+
+### Mixed-job swarm feed and the ROADMAP tick (2026-12-30)
+
+The live run above did not reach the swarm's trust gate; the job stays queued. Still open,
+and still out of scope for the unverified-state brief: the production feed of a live
+job's sources into the swarm. The maintainer also decides when the ROADMAP bullet is ticked.
 
 ### G2 UDP inflate: what the change leaves out (2026-12-29)
 
