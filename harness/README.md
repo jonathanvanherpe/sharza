@@ -74,13 +74,20 @@ tokens. Before selecting new work, the harness also maintains the pending queue:
   treated as broken; the harness runs an agent on that PR branch to inspect the
   check logs and fix the cause, verifies, and pushes the fix.
 
-It does this one PR at a time and never merges PRs. If it cannot fix the
-problem, it notifies and leaves the PR for manual review.
+It does this one PR at a time and never merges PRs. Each conflict or failing
+check gets **one** fix attempt per PR head commit (`attemptedFixes` in state);
+it is not retried every cycle. If that attempt cannot fix the problem, it
+notifies and leaves the PR for manual review until a new commit lands.
 
 When the selector says `WAIT` (the next roadmap item conflicts with a
-pending PR), the harness records `nextPRCheckAt` and sleeps until then without
-running any model. The wait doubles on every `WAIT`, from 1 minute up to **one
-week**, and resets when the set of pending PRs changes.
+pending PR), the harness records `waitFingerprint` (each pending PR's number and
+head commit) and `nextPRCheckAt`. While that fingerprint is unchanged, no
+selector runs and no model is called. The selector runs again only when a PR is
+opened, merged, closed, or gets a new commit, or when the fallback re-check
+(`nextPRCheckAt`, 24 hours) passes.
+
+A selector decision brief (`gateUntil`) follows the same rule: it is not
+re-asked while the pending PRs are unchanged, with the same 24-hour fallback.
 
 The selector is allowed to start independent work in parallel. Once it has done
 so for a given set of pending PRs, `harness/.state/parallel-lock.json` records
@@ -200,8 +207,9 @@ RPC surface changes are allowed: no external clients depend on the RPC yet
 
 When `/next-task` returns a decision brief (`Result: WAIT`, `Decision needed
 from you`) instead of an implementation brief, the harness stops before
-branching, notifies with the reason and what to do, and waits one hour before
-asking again (`gateUntil` in state, no model calls while waiting). If a cycle
+branching, notifies with the reason and what to do, and does not ask again
+while the pending PRs are unchanged (`gateUntil` and `gateFingerprint` in state,
+re-check after 24 hours at the latest). If a cycle
 still fails, the notification includes the agent's own explanation of why no
 work landed plus a concrete next step (`diagnostics.mjs`), with a deep link to
 the session. Ready-for-review notifications link to the pull request when one
@@ -220,8 +228,8 @@ the dependency is approved.
 - `router.mjs` — model discovery and routing
 - `pr.mjs` — code-change detection and human-readable PR titles/bodies
 - `pr.test.mjs` — guards the docs-only rule and the title fallback
-- `pending.mjs` — pending-PR backoff and parallel-work lock
-- `pending.test.mjs` — guards the backoff cap and lock invalidation
+- `pending.mjs` — pending-PR fingerprint, WAIT hold and parallel-work lock
+- `pending.test.mjs` — guards the WAIT hold, fingerprint and lock invalidation
 - `diagnostics.mjs` — decision-brief detection and actionable failure messages
 - `diagnostics.test.mjs` — guards the explanation and next-step wording
 - `ntfy.mjs` — notifications, IPv4-pinned

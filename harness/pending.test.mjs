@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // pending.test.mjs - guards the pending-PR debounce and parallel-work lock:
-// waits double up to one week, and a cached independence decision applies
-// only to the exact same set of pending PRs.
+// a WAIT holds while the PRs (numbers and head commits) are unchanged, and a
+// cached independence decision applies only to the exact same set of PRs.
 //
 // Run: node --test harness/pending.test.mjs
 
@@ -13,11 +13,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
-  INITIAL_WAIT_MS,
-  MAX_WAIT_MS,
+  RECHECK_MS,
   PARALLEL_DECISION,
   prSetKey,
-  nextWaitMs,
+  prFingerprint,
+  isStillWaiting,
+  attemptKey,
   lockMatchesPRs,
   loadParallelLock,
   writeParallelLock,
@@ -30,14 +31,33 @@ test("PR set identity is order-independent and accepts numbers or objects", () =
   assert.equal(prSetKey([]), "");
 });
 
-test("backoff doubles each WAIT and caps at one week", () => {
-  assert.equal(INITIAL_WAIT_MS, 60_000);
-  assert.equal(MAX_WAIT_MS, 7 * 24 * 60 * 60 * 1000);
-  let wait = INITIAL_WAIT_MS;
-  for (let i = 0; i < 20; i++) wait = nextWaitMs(wait);
-  assert.equal(wait, MAX_WAIT_MS);
-  assert.equal(nextWaitMs(MAX_WAIT_MS), MAX_WAIT_MS);
-  assert.equal(nextWaitMs(undefined), INITIAL_WAIT_MS * 2);
+test("PR fingerprint changes when a pending PR gets a new head commit", () => {
+  const before = prFingerprint([{ number: 134, headSha: "aaa" }]);
+  assert.equal(prFingerprint([{ number: 134, headSha: "aaa" }]), before);
+  assert.notEqual(prFingerprint([{ number: 134, headSha: "bbb" }]), before);
+  assert.notEqual(prFingerprint([{ number: 135, headSha: "aaa" }]), before);
+  assert.equal(prFingerprint([]), "");
+});
+
+test("a recorded WAIT holds only while PRs are unchanged and the re-check has not passed", () => {
+  const now = Date.parse("2026-12-31T00:00:00Z");
+  const until = new Date(now + RECHECK_MS).toISOString();
+  const fp = prFingerprint([{ number: 134, headSha: "aaa" }]);
+
+  assert.equal(RECHECK_MS, 24 * 60 * 60_000);
+  assert.equal(isStillWaiting({ until, savedFingerprint: fp, fingerprint: fp, now }), true);
+  assert.equal(
+    isStillWaiting({ until, savedFingerprint: fp, fingerprint: prFingerprint([{ number: 134, headSha: "bbb" }]), now }),
+    false,
+  );
+  assert.equal(isStillWaiting({ until, savedFingerprint: fp, fingerprint: fp, now: now + RECHECK_MS }), false);
+  assert.equal(isStillWaiting({ until: null, savedFingerprint: fp, fingerprint: fp, now }), false);
+});
+
+test("the fix-attempt key is per PR head, so a new commit gets one new attempt", () => {
+  assert.equal(attemptKey({ number: 9, headSha: "a" }, "failing"), "failing:9@a");
+  assert.notEqual(attemptKey({ number: 9, headSha: "a" }, "failing"), attemptKey({ number: 9, headSha: "b" }, "failing"));
+  assert.notEqual(attemptKey({ number: 9, headSha: "a" }, "failing"), attemptKey({ number: 9, headSha: "a" }, "conflict"));
 });
 
 test("a parallel lock matches only its exact set of pending PRs", () => {

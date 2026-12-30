@@ -3,8 +3,10 @@
 // pending.mjs - debounce and parallel-work lock for pending pull requests.
 //
 // Checking whether a PR is still open costs one GitHub REST call, not a model
-// token. The harness only spends tokens on the independence decision when it
-// has no valid cached decision and the backoff window has elapsed.
+// token. The harness only spends tokens on the independence decision when the
+// set of pending PRs (numbers and head commits) differs from the one a WAIT or
+// a maintainer-decision gate was recorded against, or when the fallback
+// re-check interval has elapsed.
 //
 // While the same set of PRs stays pending, a cached "independent" decision is
 // reused (documented in harness/.state/parallel-lock.json). Any change to the
@@ -14,8 +16,7 @@ import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const INITIAL_WAIT_MS = 60_000;
-export const MAX_WAIT_MS = 7 * 24 * 60 * 60 * 1000; // one week
+export const RECHECK_MS = 24 * 60 * 60_000;
 export const PARALLEL_DECISION = "parallel-allowed";
 
 const STATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".state");
@@ -30,10 +31,31 @@ export function prSetKey(prs) {
     .join(",");
 }
 
-/** Exponential backoff: double each WAIT until the wait reaches one week. */
-export function nextWaitMs(currentMs) {
-  const base = Number.isFinite(currentMs) && currentMs >= INITIAL_WAIT_MS ? currentMs : INITIAL_WAIT_MS;
-  return Math.min(base * 2, MAX_WAIT_MS);
+/**
+ * Identity of the pending PRs as they are now: number and head commit. A WAIT
+ * stays valid only while this is unchanged, so a force-push or a new commit on
+ * a pending PR is a change that gets a fresh decision.
+ */
+export function prFingerprint(prs) {
+  return (Array.isArray(prs) ? prs : [])
+    .filter((pr) => pr && typeof pr === "object" && Number.isFinite(pr.number))
+    .map((pr) => `${pr.number}@${pr.headSha ?? ""}`)
+    .sort()
+    .join(",");
+}
+
+/**
+ * True while a recorded WAIT or gate still applies: the PRs are unchanged and
+ * the fallback re-check time has not passed.
+ */
+export function isStillWaiting({ until, savedFingerprint, fingerprint, now = Date.now() }) {
+  const untilMs = Date.parse(until ?? "");
+  return Number.isFinite(untilMs) && untilMs > now && savedFingerprint === fingerprint;
+}
+
+/** Key for a conflict or failing-check fix attempt on one PR head. */
+export function attemptKey(pr, kind) {
+  return `${kind}:${pr.number}@${pr.headSha ?? ""}`;
 }
 
 /** A cached independence decision applies only to the exact same PR set. */

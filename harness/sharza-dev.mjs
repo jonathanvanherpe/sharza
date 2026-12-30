@@ -46,9 +46,11 @@ import {
   buildPrBody,
 } from "./pr.mjs";
 import {
-  INITIAL_WAIT_MS,
+  RECHECK_MS,
   prSetKey,
-  nextWaitMs,
+  prFingerprint,
+  isStillWaiting,
+  attemptKey,
   lockMatchesPRs,
   loadParallelLock,
   writeParallelLock,
@@ -63,9 +65,12 @@ import {
 
 const exec = promisify(execFile);
 
-/** How long to wait after a selector decision brief before asking again. */
-const DECISION_WAIT_MS = 60 * 60_000;
 const MODEL_LIST_CHECK_MS = 7 * 24 * 60 * 60_000;
+
+/** Keep the most recent fix attempts so the state file stays small. */
+function capAttempts(attempts) {
+  return Object.fromEntries(Object.entries(attempts).slice(-50));
+}
 
 /**
  * Once a week, bring the candidate list up to date with what OpenCode reports:
@@ -598,7 +603,6 @@ async function main(argv) {
 
   let state = loadState();
   const pendingPRs = Array.isArray(state.pendingPRs) ? [...state.pendingPRs] : [];
-  let waitDelayMs = typeof state.waitDelayMs === "number" ? state.waitDelayMs : INITIAL_WAIT_MS;
 
   if (args.has("--test-notify")) {
     const res = await notify("Sharza harness test notification. Nothing to do.", {
@@ -685,9 +689,8 @@ async function main(argv) {
   // A change in the set of pending PRs invalidates both the backoff and the
   // cached parallel-work lock: a fresh independence decision is required.
   if (prSetKey(pendingPRs) !== prKeyBefore) {
-    waitDelayMs = INITIAL_WAIT_MS;
     clearParallelLock();
-    state = { ...loadState(), pendingPRs, waitDelayMs, nextPRCheckAt: null, gateUntil: null };
+    state = { ...loadState(), pendingPRs, nextPRCheckAt: null, waitFingerprint: null, gateUntil: null, gateFingerprint: null };
     saveState(state);
     console.log(
       `pending PR set changed (${prKeyBefore || "none"} -> ${prSetKey(pendingPRs) || "none"}); ` +
@@ -697,20 +700,26 @@ async function main(argv) {
 
   // Conflicting PRs and failing PR checks are maintenance problems, not work
   // to wait behind. Fix them before selecting new work so the queue stays
-  // mergeable.
-  if (conflictedPRs.length > 0 && !forcedTask) {
-    const pr = conflictedPRs[0];
+  // mergeable. Each PR head gets one fix attempt; a PR that still fails after
+  // that waits for a new commit instead of spawning a session every cycle.
+  const attemptedFixes = { ...(state.attemptedFixes ?? {}) };
+  const freshConflicts = conflictedPRs.filter((pr) => !attemptedFixes[attemptKey(pr, "conflict")]);
+  if (freshConflicts.length > 0 && !forcedTask) {
+    const pr = freshConflicts[0];
+    attemptedFixes[attemptKey(pr, "conflict")] = new Date().toISOString();
     const sid = await resolveConflictingPR(pr, { remoteInfo, dryRun });
     const conflictResult = `conflict on PR #${pr.number}; attempted merge-from-main (${sid ? "session " + sid : "no session"})`;
-    saveState({ ...loadState(), lastResult: conflictResult, pendingPRs, waitDelayMs, nextPRCheckAt: null, gateUntil: null });
+    saveState({ ...loadState(), lastResult: conflictResult, pendingPRs, nextPRCheckAt: null, gateUntil: null, attemptedFixes: capAttempts(attemptedFixes) });
     return 0;
   }
-  if (failingPRs.length > 0 && !forcedTask) {
-    const pr = failingPRs[0];
+  const freshFailing = failingPRs.filter((pr) => !attemptedFixes[attemptKey(pr, "failing")]);
+  if (freshFailing.length > 0 && !forcedTask) {
+    const pr = freshFailing[0];
+    attemptedFixes[attemptKey(pr, "failing")] = new Date().toISOString();
     const sid = await resolveFailingPR(pr, { remoteInfo, dryRun });
     const names = (pr.failedChecks ?? []).map((c) => c.name).join(", ") || "checks";
     const result = `failing checks on PR #${pr.number} (${names}); attempted fix (${sid ? "session " + sid : "no session"})`;
-    saveState({ ...loadState(), lastResult: result, pendingPRs, waitDelayMs, nextPRCheckAt: null, gateUntil: null });
+    saveState({ ...loadState(), lastResult: result, pendingPRs, nextPRCheckAt: null, gateUntil: null, attemptedFixes: capAttempts(attemptedFixes) });
     return 0;
   }
 
@@ -726,38 +735,34 @@ async function main(argv) {
   }
 
   // 1. Select.
-  // Pending PRs debounce the harness: after a WAIT we do not run any model
-  // until nextPRCheckAt, which doubles on every WAIT up to one week. PR state
-  // itself is refreshed above via the GitHub API with no tokens spent, so this
-  // check happens before model discovery to keep a waiting cycle token-free.
-  const checkAtMs = Date.parse(state.nextPRCheckAt ?? "");
+  // A WAIT is recorded against the exact PR fingerprint (number and head
+  // commit). While that fingerprint is unchanged and the fallback re-check has
+  // not passed, no model runs. PR state is refreshed above via the GitHub API
+  // with no tokens spent, so a waiting cycle stays token-free, and a new commit
+  // or a PR opening or closing is seen on the next cycle.
+  const fingerprint = prFingerprint(pendingPRs);
   if (
     pendingPRs.length > 0 &&
     !forcedTask &&
     !parallelAllowed &&
-    Number.isFinite(checkAtMs) &&
-    checkAtMs > Date.now()
+    isStillWaiting({ until: state.nextPRCheckAt, savedFingerprint: state.waitFingerprint, fingerprint })
   ) {
-    const remaining = checkAtMs - Date.now();
     console.log(
-      `pending PR(s) #${prSetKey(pendingPRs)}: debounced until ` +
-        `${new Date(checkAtMs).toISOString()} (${Math.round(remaining / 60000)}m left); ` +
-        "no model calls",
+      `pending PR(s) #${prSetKey(pendingPRs)}: unchanged since WAIT; re-check at ` +
+        `${state.nextPRCheckAt}; no model calls`,
     );
-    if (!dryRun) await sleep(remaining);
     return 0;
   }
 
   // A selector decision brief (human gate / permission needed) pauses the
-  // harness without spawning a builder or re-notifying every 30 seconds.
-  const gateAtMs = Date.parse(state.gateUntil ?? "");
-  if (!forcedTask && Number.isFinite(gateAtMs) && gateAtMs > Date.now()) {
-    const remaining = gateAtMs - Date.now();
+  // harness without spawning a builder or re-asking while the PRs are unchanged.
+  if (
+    !forcedTask &&
+    isStillWaiting({ until: state.gateUntil, savedFingerprint: state.gateFingerprint, fingerprint })
+  ) {
     console.log(
-      `waiting for a maintainer decision until ${new Date(gateAtMs).toISOString()} ` +
-        `(${Math.round(remaining / 60000)}m left); no model calls`,
+      `waiting for a maintainer decision (unchanged PRs; re-check at ${state.gateUntil}); no model calls`,
     );
-    if (!dryRun) await sleep(remaining);
     return 0;
   }
 
@@ -845,21 +850,20 @@ async function main(argv) {
       return 1;
     }
     if (task === "WAIT") {
-      const until = new Date(Date.now() + waitDelayMs).toISOString();
-      const nextDelay = nextWaitMs(waitDelayMs);
+      const until = new Date(Date.now() + RECHECK_MS).toISOString();
       console.log(
-        `next task is not independent of pending PR(s); debouncing ` +
-          `${Math.round(waitDelayMs / 60000)}m until ${until} (next: ${Math.round(nextDelay / 60000)}m)`,
+        `next task is not independent of pending PR(s); holding until the PRs change ` +
+          `or ${until} (no model calls before then)`,
       );
       clearParallelLock();
-      saveState({ ...loadState(), pendingPRs, waitDelayMs: nextDelay, nextPRCheckAt: until });
+      saveState({ ...loadState(), pendingPRs, nextPRCheckAt: until, waitFingerprint: fingerprint });
       return 0;
     }
     // A decision brief is an answer for the maintainer, not a task for the
     // builder. Stop here, explain what is needed, and wait before asking again.
     const brief = detectDecisionBrief(task);
     if (brief.kind === "decision") {
-      const gateUntil = new Date(Date.now() + DECISION_WAIT_MS).toISOString();
+      const gateUntil = new Date(Date.now() + RECHECK_MS).toISOString();
       const sid = picked.sessionID ?? streamSessionID(picked.stdout);
       console.log(`\nselector asked for a maintainer decision: ${brief.reason}\n`);
       await notify(
@@ -867,7 +871,7 @@ async function main(argv) {
           id: state.cycles + 1,
           reason: brief.reason,
           brief: task,
-          waitMinutes: Math.round(DECISION_WAIT_MS / 60000),
+          waitMinutes: Math.round(RECHECK_MS / 60000),
         }),
         { title: "Sharza harness needs a decision", priority: "high", tags: ["warning"], url: appDeepLink(sid) },
       );
@@ -878,9 +882,9 @@ async function main(argv) {
         lastTask: task,
         lastResult: `paused for maintainer decision: ${brief.reason}`,
         pendingPRs,
-        waitDelayMs,
         nextPRCheckAt: null,
         gateUntil,
+        gateFingerprint: fingerprint,
         history: [
           ...(fresh.history ?? []),
           { at: new Date().toISOString(), branch: null, title: brief.reason, result: "awaiting maintainer decision; no agent started" },
@@ -898,8 +902,8 @@ async function main(argv) {
     if (pendingPRs.length > 0 && !parallelAllowed) {
       writeParallelLock({ prs: pendingPRs, task, branch });
     }
-    if (Number.isFinite(checkAtMs) || Number.isFinite(gateAtMs)) {
-      saveState({ ...loadState(), nextPRCheckAt: null, gateUntil: null });
+    if (state.nextPRCheckAt || state.gateUntil) {
+      saveState({ ...loadState(), nextPRCheckAt: null, gateUntil: null, waitFingerprint: null, gateFingerprint: null });
     }
   }
 
@@ -1090,7 +1094,6 @@ async function main(argv) {
       lastTask: task,
       lastResult: why,
       pendingPRs,
-      waitDelayMs,
       nextPRCheckAt: null,
       gateUntil: null,
       history: [
@@ -1184,7 +1187,6 @@ async function main(argv) {
 
   if (pushed && prCreated && prNumber) {
     pendingPRs.push({ number: prNumber, url: prUrl, title, at: new Date().toISOString() });
-    waitDelayMs = INITIAL_WAIT_MS;
     clearParallelLock();
   }
 
@@ -1200,7 +1202,6 @@ async function main(argv) {
     lastTask: task,
     lastResult: `branch ${branch} ${landed}${prUrl ? ` - ${prUrl}` : ""}`,
     pendingPRs,
-    waitDelayMs,
     nextPRCheckAt: null,
     gateUntil: null,
     history: [
