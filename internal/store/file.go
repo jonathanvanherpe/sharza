@@ -42,8 +42,14 @@ type fileFormat struct {
 
 var _ Store = (*FileStore)(nil)
 
-// Open loads or creates a FileStore, running migrations.
-func Open(opts FileStoreOptions) (*FileStore, error) {
+// Open loads or creates the state store, running migrations. Callers hold
+// the Store interface, so a database backend can replace the JSON file here
+// without touching them.
+func Open(opts FileStoreOptions) (Store, error) {
+	return openFile(opts)
+}
+
+func openFile(opts FileStoreOptions) (*FileStore, error) {
 	if opts.Path == "" {
 		return nil, fmt.Errorf("store: path is required")
 	}

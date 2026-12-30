@@ -99,6 +99,13 @@ func (h Handshake) RemoteIP() string {
 	return v
 }
 
+// IsUltrapeer reports whether the peer declares itself an ultrapeer with
+// X-Ultrapeer: True. A link without the header is a leaf or a normal node.
+func (h Handshake) IsUltrapeer() bool {
+	v, _ := h.Get("X-Ultrapeer")
+	return strings.EqualFold(v, "true")
+}
+
 // Network returns the X-Gnutella-Network header, if any. The header
 // appears in neither RFC but is common in the wild, and the task brief
 // calls for it, so it is surfaced here for completeness.
