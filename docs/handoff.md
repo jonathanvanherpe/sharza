@@ -55,6 +55,40 @@ Next step, a maintainer decision (see Open questions below): gtk's burst deliver
 pause needs either a gtk behaviour that trickles the body, or a servent that trickles it. The
 scripted-servent option (handoff option 3) already covers pause in the feed unit tests.
 
+### P1 explicit unverified job: browser check seeds both kinds of job (2026-12-30)
+
+The UI clause now has its browser evidence with **both** badges on one live page, which the
+earlier runs could not show (they had no verifiable job). No file under `internal/`, `cmd/`,
+`assets/` or `docs/ROADMAP.md` changed. The new file is `harness/transfers-browser-check.mjs`.
+
+- The script builds `sharzad` and `sharza-ctl` into a scratch dir and starts the daemon with
+  `--no-workers` and a temp config and state dir. It seeds one Gnutella-only job
+  (`gnutella://127.0.0.1:16399/seed-file-1`) and one BitTorrent magnet job through the control
+  socket, then loads the served page in Chrome and reads `#transfers` from the DOM.
+- `--no-workers` means no engine runs, so both jobs stay `queued`. The check proves the stored
+  verification state reaches the browser, not any transfer. The magnet job still shows `verified`
+  without a BitTorrent worker, because `jobsAdd` derives the stored flag from the URI.
+- Browser: Playwright (from the opencode-mobile install) on a throwaway headless profile with
+  `/usr/bin/google-chrome`. The dedicated Chrome on port 9223 was not running, so the script
+  falls back to the throwaway profile and records which one it used. Read-only, localhost only.
+- DOM result (12 of 12 checks passed):
+  - Gnutella row: `badge unverified` with text `unverified`.
+  - Magnet row: `badge verified` with text `verified`, and no unverified class.
+  - One note under the table: "unverified this job has no verifiable source (Gnutella has no
+    content hash), so its blocks are not trusted as verified."
+  - No console or page errors.
+- API and CLI agree. `sharza-ctl jobs` and `GET /api/jobs` both report the Gnutella job
+  `unverified` and the magnet job `verified`.
+- Evidence: `/tmp/opencode/sharza-transfers/transfers-panel.png` (viewed: the amber
+  `unverified` badge and the green `verified` badge, with the note below),
+  `transfers-full.png`, `browser-check.json`, `cli-jobs.txt`, `api-jobs.json`. The run's
+  daemon log and temp config are in `/tmp/opencode/sharza-transfers/run-*`.
+- Gate on this tree before the script was added: `go build ./...`, `go vet ./...` and
+  `go test -count=1 ./...` all green (18 packages `ok`). The change adds no Go file, so no
+  SPDX or cgo change follows from it. The script carries an SPDX header.
+- The ROADMAP bullet is not ticked. That is the maintainer's call, and the mixed-job swarm
+  check is still open (see the open questions at the end of this file).
+
 ### P1 explicit unverified job: Transfers panel screenshot, second run (2026-12-30)
 
 Browser evidence for the UI clause of the P1 unverified-job bullet, run from `main` with no code
@@ -1908,3 +1942,21 @@ Out of scope for the verification check, and still open:
   maintainer decisions already recorded above. Not touched here.
 - **`gh pr list --state open`** returned no output with exit 0 in this run as well. Treated
   as no open PRs, but the maintainer should confirm.
+
+### P1 explicit unverified job: browser check is not a live engine run (2026-12-30)
+
+Out of scope for the browser-evidence slice, and still open:
+
+- **No live transfer behind either job.** `harness/transfers-browser-check.mjs` runs with no
+  workers, so neither seeded job leaves `queued`. It proves the stored verification state
+  reaches the Transfers panel. It does not prove a Gnutella job downloads or that a BitTorrent
+  job's verification is driven by the engine.
+- **Dedicated Chrome on port 9223 was not used.** The brief named it, but it was not running.
+  The script tries `SHARZA_CDP_URL` first and falls back to a throwaway headless profile. Run it
+  once against the dedicated profile to close that point.
+- **Firefox MCP not used.** It cannot attach to the default profile (no Marionette flags), as
+  recorded in the earlier entries. The Playwright run stands in for it.
+- **Mixed-job swarm check and ROADMAP tick.** Unchanged from the entries above. The maintainer
+  decides the tick.
+- **`gh pr list --state open`** was not re-checked in this cycle. The brief said the maintainer
+  should confirm there are no open PRs before the harness opens a branch.
