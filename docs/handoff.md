@@ -6,6 +6,41 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 job feed: the stored-job path is proven against gtk-gnutella (2026-12-30)
+
+Test-only slice. No file under `internal/` or `cmd/` changed. The new file is
+`internal/supervisor/oracle_gtkgnutella_job_test.go`.
+
+`TestGTK_GnutellaJob` runs the product path: a real supervisor over its UDS, a real
+`--role=g2` worker running the Gnutella engine and the job feed, and a gtk-gnutella
+1.3.2-31 ultrapeer on loopback sharing a 64 KiB file. The job is added over RPC with
+`gnutella://127.0.0.1:<gtk>/sharzajob-oracle.bin`, and no peer is configured, so the
+feed's `AddPeer` is what reaches gtk. It reports `--- PASS` (not SKIP) in about 74 s.
+
+What the run showed:
+- The supervisor listed the job as `queued`, `running`, `completed`.
+- The worker log has `job <id>: downloading ... from 127.0.0.1:<gtk>`. The feed writes
+  that line only after the `running` report returns nil, so it is the evidence for the
+  running report. It also names the QUERYHIT source.
+- `complete == size` (65536), the bytes on disk equal the seed, and the job is listed
+  `unverified` with `Verified == false`.
+
+Mutation checks, each restored with a SHA-256 comparison:
+- `verificationOf` forced to `verified`: the test goes red on `listed job after
+  completion ... Verification:verified, want one unverified job`.
+- The feed's `completed` report sent as `running`: the test goes red after the 3-minute
+  deadline (`stayed [queued running]`). Restored to `completed`.
+
+Gate: `go build ./...`, `go vet ./...`, `go test -race -count=1 ./...` (18 packages `ok`),
+`CGO_ENABLED=0 go list -deps ./cmd/sharzad` shows no cgo, and `CGO_ENABLED=0 go build ./...`
+ok. The new file carries the SPDX header and is gofmt-clean. Without `GTK_GNUTELLA_BIN`
+the test SKIPs with a message that says it is not a pass.
+
+**Evidence level.** The job-to-engine path now has a gtk-gnutella run, one job, one file,
+loopback only. It does not cover retry, pause mid-transfer, or a mixed job. **P1 bullet
+"full job list, add, pause, resume, remove … against a real engine" is not ticked.**
+`docs/ROADMAP.md` was not touched.
+
 ### P1 job feed: a stored Gnutella job reaches the engine and downloads (2026-12-30)
 
 Before this cycle nothing connected a stored job to an engine. The supervisor stored jobs and
@@ -1283,6 +1318,33 @@ differential test later:
   narrow the set. This is the one most likely to need revisiting.
 
 ## Open questions (this cycle)
+
+### P1 job feed: a daemon job takes about 74 s to complete
+
+`TestGTK_GnutellaJob` took 74 s, against about 1 s for the in-process feed test. The
+daemon's feed uses `jobfeed.DefaultInterval` (30 s), and `cmd/sharzad` sets no interval
+and has no config knob for it. `Engine.AddPeer` also returns before the handshake, so a
+search right after it may run before the peer is connected, and then the next search
+waits another 30 s. I measured the total but have not traced which of these causes it,
+so the cause is not confirmed. A decision is needed on whether the feed should search
+after the dial completes, and whether the interval should be configurable.
+
+### P1 job feed: the gtk launcher is duplicated in the supervisor test
+
+`oracle_gtkgnutella_job_test.go` repeats the launch and seed steps of
+`TestGTK_GnutellaOracle` (`internal/engine/gnutella`). Those helpers are test-only to
+that package, so a `package supervisor` test cannot import them. Moving them into a
+shared test-support package would touch `internal/`, which this slice did not do. The
+two copies must be kept in step by hand.
+
+### P1 job feed: out of scope for this slice
+
+- The production source-dial trust gate. The feed dials whatever a job's `gnutella://`
+  URI names, and no decision has been made on whether a job's sources may reach the
+  swarm.
+- Retry or backoff after a transient fetch error, and pausing mid-transfer. The oracle
+  covers a single uninterrupted transfer only.
+- Mixed BT/ed2k jobs, G2 TCP/QH2, the relay oracle (P1 items 4 and 5), and the web UI.
 
 ### P4 amuled oracle: the verified download path still asks past end of file
 
