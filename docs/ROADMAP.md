@@ -226,3 +226,4 @@ Not committed. Recorded so the ideas are not lost.
 - cross-seeding between a job and an existing local copy
 - Level 2 leased scheduling, once Level 1 shows where contention actually is
 - seeding-only mode with port-forward checks
+- out-of-band (UDP) query proxying, a prerequisite for ultrapeer election: gtk-gnutella's `can_become_ultra()` requires `good_udp_support`, which is OOB query proxying with UDP active (`src/core/nodes.c`)

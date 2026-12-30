@@ -12,7 +12,7 @@ import (
 func newStore(t *testing.T) (*FileStore, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "state.json")
-	s, err := Open(FileStoreOptions{Path: path})
+	s, err := openFile(FileStoreOptions{Path: path})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestStateSurvivesRestart(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
 
-	first, err := Open(FileStoreOptions{Path: path})
+	first, err := openFile(FileStoreOptions{Path: path})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestStateSurvivesRestart(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	second, err := Open(FileStoreOptions{Path: path})
+	second, err := openFile(FileStoreOptions{Path: path})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestCorruptStateFileIsReported(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	if _, err := Open(FileStoreOptions{Path: path}); err == nil {
+	if _, err := openFile(FileStoreOptions{Path: path}); err == nil {
 		t.Error("Open on corrupt file = nil, want error")
 	}
 }
@@ -301,7 +301,7 @@ func TestOperationsAfterCloseFail(t *testing.T) {
 
 func TestOpenRequiresPath(t *testing.T) {
 	t.Parallel()
-	if _, err := Open(FileStoreOptions{}); err == nil {
+	if _, err := openFile(FileStoreOptions{}); err == nil {
 		t.Error("Open with empty path = nil, want error")
 	}
 }

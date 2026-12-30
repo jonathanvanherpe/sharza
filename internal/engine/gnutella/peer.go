@@ -158,6 +158,9 @@ func (p *peer) accept(r io.Reader) (io.Reader, bool, error) {
 	if !confirm.IsOK() {
 		return nil, false, fmt.Errorf("client refused connection: %s", confirm.Status())
 	}
+	if hs.IsUltrapeer() {
+		p.pc.ultrapeer.Store(true)
+	}
 	// A client may declare its compressed stream in the CONNECT or in
 	// the confirmation (gtk-gnutella honours both placements), so both
 	// are checked before the loop starts reading messages.
@@ -243,6 +246,9 @@ func (p *peer) connect(r io.Reader) (io.Reader, error) {
 	}
 	if !hs.IsOK() {
 		return nil, fmt.Errorf("peer refused connection: %s", hs.Status())
+	}
+	if hs.IsUltrapeer() {
+		p.pc.ultrapeer.Store(true)
 	}
 	// Step 6: confirm, then the peer starts sending binary messages.
 	if err := p.write(OKReply()); err != nil {
@@ -384,6 +390,9 @@ func (p *peer) handle(hdr Header, payload []byte) error {
 		return p.handleQueryHit(hdr, payload)
 	case MsgPush:
 		return p.handlePush(hdr, payload)
+	case MsgVendor:
+		p.handleConnectBack(payload)
+		return nil
 	default:
 		p.logf("ignoring unknown payload type 0x%02x from %s", hdr.Type, p.conn.RemoteAddr())
 		return nil

@@ -165,6 +165,10 @@ type peerConn struct {
 	// g2 is set once the handshake has agreed to a Gnutella2 TCP link.
 	// A G2 link carries G2 frames only, so Gnutella forwarding skips it.
 	g2 atomic.Bool
+	// ultrapeer is set once the handshake shows the remote declared
+	// X-Ultrapeer: True. It classifies the link only; it changes nothing
+	// about how the link is served.
+	ultrapeer atomic.Bool
 }
 
 // write sends b to the peer connection, serialising concurrent writers.
@@ -197,6 +201,10 @@ type Engine struct {
 	// routing is the engine's query forwarding table.
 	routing *routingTable
 
+	// reach tracks connect-back requests and whether a dial-back has
+	// confirmed this servent is reachable from outside.
+	reach *reachability
+
 	// dialed records every address a dial loop has been started for,
 	// so a host listed by both the config and a webcache (or by two
 	// caches) gets one loop, not two competing connections.
@@ -216,7 +224,60 @@ func New() *Engine {
 		dialed:   make(map[string]struct{}),
 		searches: newSearchRegistry(),
 		routing:  newRoutingTable(),
+		reach:    newReachability(),
 	}
+}
+
+// Reachable reports whether a connect-back dial has confirmed that this
+// servent accepts inbound connections.
+func (e *Engine) Reachable() bool {
+	return e.reach.Reachable()
+}
+
+// RequestConnectBack asks every live Gnutella link to dial our listen port
+// back. It returns how many links were asked. Reachable turns true once a
+// dial-back arrives from one of them.
+func (e *Engine) RequestConnectBack() int {
+	if e.laddr == nil {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(e.laddr.String())
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return 0
+	}
+	payload := EncodeConnectBack(uint16(port))
+
+	e.mu.Lock()
+	links := make([]*peerConn, 0, len(e.peers))
+	for pc := range e.peers {
+		if !pc.g2.Load() {
+			links = append(links, pc)
+		}
+	}
+	e.mu.Unlock()
+
+	sent := 0
+	now := time.Now()
+	for _, pc := range links {
+		host, _, err := net.SplitHostPort(pc.addr.String())
+		if err != nil {
+			continue
+		}
+		hdr := Header{ID: newDescriptorID(), Type: MsgVendor, TTL: 1, Length: uint32(len(payload))}
+		msg := append(hdr.AppendTo(nil), payload...)
+		// Expect the dial-back before the request leaves, so a fast
+		// dial-back cannot arrive before the request is recorded.
+		e.reach.expect(host, now)
+		if err := pc.write(msg); err != nil {
+			continue
+		}
+		sent++
+	}
+	return sent
 }
 
 // Ready is closed once Run has bound the listener. It never closes if
@@ -308,6 +369,9 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 			return fmt.Errorf("gnutella: accept: %w", err)
 		}
 		pc := &peerConn{conn: conn, addr: conn.RemoteAddr()}
+		if host, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err == nil {
+			e.reach.confirm(host, time.Now())
+		}
 		e.mu.Lock()
 		e.peers[pc] = struct{}{}
 		e.mu.Unlock()
@@ -334,6 +398,20 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	e.wg.Wait()
 	logf("stopped")
 	return nil
+}
+
+// UltrapeerLinks counts the live Gnutella links whose remote declared
+// X-Ultrapeer: True. Gnutella2 links are not counted.
+func (e *Engine) UltrapeerLinks() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for pc := range e.peers {
+		if pc.ultrapeer.Load() && !pc.g2.Load() {
+			n++
+		}
+	}
+	return n
 }
 
 // AddPeer starts a dial loop for addr after Run has started, exactly as a
