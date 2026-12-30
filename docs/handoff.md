@@ -6,6 +6,37 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 explicit unverified job: verified by test and mutation (2026-12-30)
+
+The brief asked for verification, not new code. The three halves already on
+`main` (supervisor `verificationOf` and CLI label, swarm trust gate, web
+Transfers badge) were run and mutation-checked. No file under `internal/` or
+`cmd/` changed.
+
+Named tests, run with `-run 'Unverified|Verification|Verified' -count=1 -v`,
+all PASS (none SKIP): `TestGnutellaOnlyContributionUnverifiedWhenVerifiableSourceExists`,
+`TestMixedJobGnutellaBlocksNotAcceptedAsVerified` (swarm);
+`TestShellShowsUnverifiedBadgeAndExplanation`, `TestJobsEndpointCarriesVerification`,
+`TestEventsSnapshotCarriesVerification` (web);
+`TestSharzaCtlLabelsUnverifiedJob`, `TestVerificationOfIgnoresStoredFlagWithoutHash`,
+`TestJobsListReportsVerification`, `TestVerifiedOnlyForHashedSources` (supervisor).
+`cmd/sharza-ctl` has no test files; its CLI label is tested in `internal/supervisor/ctl_test.go`.
+
+Mutation checks, each reverted with a SHA-256 comparison:
+- `refused()` in `internal/swarm/swarm.go` forced to `false`: the Gnutella-only swarm test goes red.
+- `Swarm.Unverified()` returning an empty slice: the same test fails on `Unverified len = 0, want 3`.
+- `verificationOf` forced to `verified`: the CLI, supervisor list and RPC tests, and the web jobs and websocket payload tests go red.
+- The served Transfers note text changed: `TestShellShowsUnverifiedBadgeAndExplanation` goes red.
+
+Gate: `go build ./...`, `go vet ./...`, `go test -race -count=1 ./...` (17 packages
+`ok`, exit 0), `CGO_ENABLED=0 go build ./...`, and `CGO_ENABLED=0 go list -deps
+./cmd/sharzad` shows no cgo. SPDX: all 184 `.go` files carry the header.
+
+Caveats, so the ROADMAP line is not read as more than it is:
+- The shell test is a string check on the served HTML. No browser run of the panel was done.
+- The swarm gate is wired into the BT, ed2k and Gnutella engine adapters. Whether a live
+  job's sources reach the swarm end to end is still open (see Open questions).
+
 ### Gnutella2 UDP: deflated payloads are inflated (2026-12-29)
 
 `parseG2UDPFrame` no longer refuses the deflate flag (0x01). On part 1 with the
@@ -1521,3 +1552,19 @@ Left open, each out of scope for this slice:
   swarm halves, but the bullet is still listed. The maintainer should tick it
   and say which P1 bullets remain.
 - Scheduler gating and `gnutella_caches` / live `ukhl:` verification: unchanged.
+
+### P1 unverified job: what the 2026-12-30 verification leaves open
+
+Out of scope for the verification check, and still open:
+- **Production source feed to the swarm.** The trust gate fires only once the swarm
+  learns of a verifiable source through `New`, `AddNetwork` or a BT/ed2k lease or
+  completion. Confirm that a live mixed job reaches the swarm with its BT or ed2k
+  source before the P1 exit gate is claimed.
+- **Browser run of the Transfers panel.** The UI check is a string match on the served
+  HTML. A Firefox or Playwright screenshot against a live daemon is still needed.
+- **ROADMAP tick.** The bullet is annotated, not struck, because of the two items above.
+  The maintainer decides when to close it.
+- **P1 items 4 and 5** (gtk-gnutella relay oracle, G2 TCP and QH2): blocked on the
+  maintainer decisions already recorded above. Not touched here.
+- **`gh pr list --state open`** returned no output with exit 0 in this run as well. Treated
+  as no open PRs, but the maintainer should confirm.
