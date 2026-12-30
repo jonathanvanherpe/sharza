@@ -923,6 +923,48 @@ They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
 
+### P1 job lifecycle against gtk-gnutella: pause mid-transfer is blocked (2026-12-30)
+
+The pause, resume and remove oracle (`TestGTK_GnutellaJobLifecycle`,
+`oracle_gtkgnutella_job_lifecycle_test.go`) is written but **not green**. It
+FAILs when `GTK_GNUTELLA_BIN` is set, so the ROADMAP bullet stays unticked. No
+supervisor or feed code was changed.
+
+What the first run showed:
+- To pause mid-transfer, the test throttles gtk's HTTP upload with
+  `bandwidth_output_limit = TRUE` and `output_bandwidth = 1024`. That is the
+  correct gtk key pair (`settings`: `gnet_property.c` props 90 and 129).
+- gtk does not send a whole-file response under a throttle. `upload_request_for_shared_file`
+  (`uploads.c` ~L5314) caps each response at the largest power of two at or below
+  `TX_DURATION (20 s) × bw`, with a 16 KiB floor. At 1 KiB/s it sent a 16384-byte
+  200 with `Content-Length 16384`, then `400 Timeout waiting for follow-up`.
+- `FetchWithClient` (`download.go` ~L279 in the `200` path) refuses a short
+  `Content-Length` as `ErrSizeMismatch`, and truncates the file. The job went
+  `failed`. Sharza cannot follow gtk's chunked response, because the downloader
+  issues one GET and never a follow-up `Range`.
+- A whole-file response needs `bw ≥ 3277 B/s`. Then the 64 KiB file takes about
+  20 s, which is inside the feed's 30 s poll (`DefaultInterval`, not configurable
+  in the worker). The pause would race the download's end, so it is not
+  deterministic.
+
+Options, none taken, each a maintainer decision:
+1. Teach `Downloader` to follow gtk's chunked responses: a follow-up `Range` on the
+   same peer until `complete == size`. This is an engine change in
+   `internal/engine/gnutella/download.go`, outside the brief's file list.
+2. Make the feed poll interval configurable for tests (for example via a
+   `jobfeed.Config` field the worker reads from the environment). Then a
+   throttled whole-file transfer can be paused within one poll.
+3. Pause with a scripted servent instead of gtk-gnutella. That is already covered
+   by `TestPausedGnutellaJobIsNotFed` and `TestGnutellaJobLeavesQueuedAndReachesEngine`,
+   but it is not a gtk oracle.
+
+A related point, not yet reached in any run: `FetchWithClient` truncates the file
+to its start offset on any body read error (`truncateTo(f, start)`). A pause
+cancels the body read, so the partial file would be emptied, not kept. The
+brief's "partial file remains" assertion expects otherwise. The test asserts that
+explicitly (`pause removed the partial file`), so it will catch this once option 1
+or 2 lets the run reach the pause.
+
 ### P1 unverified job: what the Transfers screenshot does not show (2026-12-30)
 
 Left open, each out of scope for the screenshot slice:
