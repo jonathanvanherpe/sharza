@@ -34,6 +34,11 @@ type Service struct {
 
 	startedAt time.Time
 
+	// jobMu serialises every job read-modify-write. A worker's progress
+	// report and a user's pause both read the job, decide, then write it;
+	// without this, a "running" report could overwrite a "paused" state.
+	jobMu sync.Mutex
+
 	mu      sync.RWMutex
 	workers map[role.Role]WorkerStatus
 }
@@ -70,6 +75,7 @@ func (s *Service) register(d *rpc.Dispatcher) {
 	d.Register(rpc.MethodJobsPause, s.jobsPause)
 	d.Register(rpc.MethodJobsResume, s.jobsResume)
 	d.Register(rpc.MethodJobsRemove, s.jobsRemove)
+	d.Register(rpc.MethodJobsReport, s.jobsReport)
 	d.Register(rpc.MethodRolesPause, s.rolesPause)
 	d.Register(rpc.MethodRolesResume, s.rolesResume)
 	d.Register(rpc.MethodLogsTail, s.logsTail)
@@ -210,7 +216,10 @@ func (s *Service) jobsAdd(_ context.Context, params json.RawMessage) (any, error
 		URIs:     p.URIs,
 		Verified: verified,
 	}
-	if err := s.st.AddJob(j); err != nil {
+	s.jobMu.Lock()
+	err := s.st.AddJob(j)
+	s.jobMu.Unlock()
+	if err != nil {
 		if errors.Is(err, store.ErrAlreadyExists) {
 			return nil, rpc.Errorf(rpc.CodeFailedPrecond, "job %s already exists", id)
 		}
@@ -244,6 +253,8 @@ func (s *Service) setState(params json.RawMessage, want store.State) (any, error
 	if p.ID == "" {
 		return nil, rpc.Errorf(rpc.CodeInvalidParams, "id is required")
 	}
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
 
 	j, err := s.st.Job(p.ID)
 	if err != nil {
@@ -278,6 +289,8 @@ func (s *Service) jobsRemove(_ context.Context, params json.RawMessage) (any, er
 	if p.ID == "" {
 		return nil, rpc.Errorf(rpc.CodeInvalidParams, "id is required")
 	}
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
 	if err := s.st.RemoveJob(p.ID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, rpc.Errorf(rpc.CodeFailedPrecond, "no such job %s", p.ID)
@@ -285,6 +298,74 @@ func (s *Service) jobsRemove(_ context.Context, params json.RawMessage) (any, er
 		return nil, fmt.Errorf("remove job: %w", err)
 	}
 	return JobReply{Job: store.Job{ID: p.ID, State: store.StateRemoved}}, nil
+}
+
+// JobReportParams is the parameter set for sharza.jobs.report, sent by a
+// worker. Size is optional: a worker that learns the file size from the
+// hit it downloads can supply it for a job added without one.
+type JobReportParams struct {
+	ID       string      `json:"id"`
+	State    store.State `json:"state"`
+	Complete int64       `json:"complete"`
+	Size     int64       `json:"size"`
+	Error    string      `json:"error"`
+}
+
+// jobsReport applies a worker's progress report. Only the supervisor writes
+// the store, so the worker's claim is checked here before it is stored:
+// a report may only move a queued or running job, so a pause or remove made
+// by a user is never undone by a late report, and "completed" must mean the
+// whole file.
+func (s *Service) jobsReport(_ context.Context, params json.RawMessage) (any, error) {
+	var p JobReportParams
+	if err := decodeParams(params, &p); err != nil {
+		return nil, err
+	}
+	if p.ID == "" {
+		return nil, rpc.Errorf(rpc.CodeInvalidParams, "id is required")
+	}
+	switch p.State {
+	case store.StateRunning, store.StateCompleted, store.StateFailed:
+	default:
+		return nil, rpc.Errorf(rpc.CodeInvalidParams,
+			"a worker may report state running, completed or failed, not %q", p.State)
+	}
+	if p.Complete < 0 || p.Size < 0 {
+		return nil, rpc.Errorf(rpc.CodeInvalidParams, "complete and size must not be negative")
+	}
+
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	j, err := s.st.Job(p.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, rpc.Errorf(rpc.CodeFailedPrecond, "no such job %s", p.ID)
+		}
+		return nil, fmt.Errorf("get job: %w", err)
+	}
+	if j.State != store.StateQueued && j.State != store.StateRunning {
+		return nil, rpc.Errorf(rpc.CodeFailedPrecond,
+			"job %s is %s; a worker report cannot change it", j.ID, j.State)
+	}
+	if j.Size == 0 && p.Size > 0 {
+		j.Size = p.Size
+	}
+	if p.State == store.StateCompleted {
+		if j.Size == 0 || p.Complete != j.Size {
+			return nil, rpc.Errorf(rpc.CodeInvalidParams,
+				"job %s cannot complete at %d of %d bytes", j.ID, p.Complete, j.Size)
+		}
+	}
+	j.State = p.State
+	j.Complete = p.Complete
+	j.Error = p.Error
+	if err := s.st.UpdateJob(j); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, rpc.Errorf(rpc.CodeFailedPrecond, "no such job %s", p.ID)
+		}
+		return nil, fmt.Errorf("update job: %w", err)
+	}
+	return JobReply{Job: j}, nil
 }
 
 // RoleParam is the parameter set for sharza.roles.pause and sharza.roles.resume.

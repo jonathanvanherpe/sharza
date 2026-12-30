@@ -25,6 +25,7 @@ import (
 	"github.com/jonathanvanherpe/sharza/internal/config"
 	"github.com/jonathanvanherpe/sharza/internal/engine/ed2k"
 	"github.com/jonathanvanherpe/sharza/internal/engine/gnutella"
+	"github.com/jonathanvanherpe/sharza/internal/jobfeed"
 	"github.com/jonathanvanherpe/sharza/internal/logring"
 	"github.com/jonathanvanherpe/sharza/internal/role"
 	"github.com/jonathanvanherpe/sharza/internal/rpc"
@@ -181,7 +182,9 @@ func runWorkerRole(ctx context.Context, r role.Role, cfg *config.Config) error {
 			<-ctx.Done()
 			return nil
 		}
-		return gnutella.New().Run(ctx, gnutella.Options{
+		eng := gnutella.New()
+		go runJobFeed(ctx, cfg, eng)
+		return eng.Run(ctx, gnutella.Options{
 			Listen:   cfg.GnutellaListen,
 			Peers:    cfg.GnutellaPeers,
 			Caches:   cfg.GnutellaCaches,
@@ -199,6 +202,17 @@ func runWorkerRole(ctx context.Context, r role.Role, cfg *config.Config) error {
 	default:
 		<-ctx.Done()
 		return nil
+	}
+}
+
+// runJobFeed hands the stored Gnutella jobs to eng. It runs beside the engine
+// and ends with the context. The supervisor keeps the store; this worker only
+// reads jobs and reports their progress back over RPC.
+func runJobFeed(ctx context.Context, cfg *config.Config, eng *gnutella.Engine) {
+	ctl := jobfeed.NewRPCControl(cfg.SocketPath)
+	defer ctl.Close()
+	if err := jobfeed.Run(ctx, ctl, eng, jobfeed.Config{DownloadDir: cfg.DownloadDir}); err != nil {
+		fmt.Fprintf(os.Stderr, "sharzad: job feed: %v\n", err)
 	}
 }
 

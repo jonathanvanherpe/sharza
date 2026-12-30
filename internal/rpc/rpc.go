@@ -98,6 +98,9 @@ const (
 	MethodJobsPause  = "sharza.jobs.pause"
 	MethodJobsResume = "sharza.jobs.resume"
 	MethodJobsRemove = "sharza.jobs.remove"
+	// MethodJobsReport is how a worker reports a job's transfer progress.
+	// Workers never write the store: the supervisor applies the report.
+	MethodJobsReport = "sharza.jobs.report"
 
 	// MethodRolesPause and MethodRolesResume toggle a worker role on and
 	// off. MethodLogsTail returns the supervisor's recent log lines for the

@@ -6,6 +6,66 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 job feed: a stored Gnutella job reaches the engine and downloads (2026-12-30)
+
+Before this cycle nothing connected a stored job to an engine. The supervisor stored jobs and
+never handed one to a worker, and the g2 worker started the engine with peers and caches only.
+That is why the live run above stayed `queued`. This cycle adds the hand-off.
+
+How it works:
+- **Pull, not push.** The supervisor never dials, so the g2 worker reads the job list itself
+  (`sharza.jobs.list`) and reports progress back (`sharza.jobs.report`, new). The supervisor
+  checks each report and is still the only writer of the store.
+- **`internal/jobfeed`** (new). For each queued or running job with a `gnutella://` URI it dials
+  the source (`Engine.AddPeer`, new), searches for the file's name, and takes the first hit with
+  the exact name and, when the job has one, the job's size. It then runs the existing
+  `Downloader.Fetch`. No new wire code.
+- **State.** The worker moves a job to `running` when a hit is found, then to `completed` (with
+  `complete = size`) or `failed` (with the error). A job with no hit stays `queued` and is
+  searched again after `Interval`. A failed job is terminal, so retry means adding it again.
+- **Pause and remove.** The feed polls the list. When a job is no longer queued or running it
+  cancels that job's transfer. The partial file stays, so resume continues from it.
+- **Report rules** (`jobsReport`). A report may only move a queued or running job, and
+  `completed` needs `complete == size`. `jobMu` serialises every job read-modify-write, so a late
+  `running` report cannot undo a pause.
+- **Unverified rule unchanged.** The feed never sets `Verified`. A Gnutella-only job still
+  reports `unverified` from `verificationOf`, after it completes too.
+- **Cgo and the RPC socket** are unchanged. `CGO_ENABLED=0 go list -deps ./cmd/sharzad` shows no cgo.
+
+Tests:
+- `TestGnutellaJobLeavesQueuedAndReachesEngine` (supervisor, `jobfeed_test.go`): a real supervisor
+  over RPC, a real engine, the feed on its own socket connection, and a scripted servent that
+  answers the QUERY and points the QUERYHIT at an `httptest` file server. The job goes
+  `queued` → `completed`, the bytes on disk equal the source, and the job is listed `unverified`.
+  It PASSES in about 0.6 s under `-race`.
+- `TestPausedGnutellaJobIsNotFed`: a paused job is never searched and stays paused. PASSES.
+- `TestWorkerReportRules`: report rules, including the paused case. PASSES.
+- `TestAddPeerRefusedBeforeRunAndAfterStop` (engine): the `AddPeer` guard. PASSES.
+- `internal/jobfeed/feed_test.go`: source parsing and hit matching. PASSES.
+
+Mutation checks, each restored with a SHA-256 comparison:
+- `if true || !eligible(j)` in `poll`: `TestGnutellaJobLeavesQueuedAndReachesEngine` goes red
+  (`stayed "queued"` after 30 s, and no query reached the peer).
+- `if false && …` in the `jobsReport` state guard: `TestWorkerReportRules` goes red
+  (`a report moved a paused job`, `paused job is now "running"`).
+
+Gate on this tree: `go build ./...` ok; `go vet ./...` ok; `go test -race -count=1 ./...` 18
+packages `ok`, exit 0; `CGO_ENABLED=0 go build ./...` ok; `CGO_ENABLED=0 go list -deps
+./cmd/sharzad` shows no cgo; SPDX on all 187 `.go` files; `gofmt -l` on the touched files is empty.
+Oracle: `TestGTK_GnutellaOracle` PASSES against `~/Projects/sharza-references/gtk-gnutella/src/gtk-gnutella`
+(in-tree binary, no need for `/tmp/opencode`), in 13 s, with 1234 bytes downloaded.
+
+**Evidence level, stated plainly.** The job→engine path is proven against a scripted servent, not
+against gtk-gnutella. The gtk oracle proves the download path it reuses, but no oracle run goes
+through a stored job. Running `TestGTK_GnutellaOracle` does not exercise this feed. The
+ROADMAP bullet stays unticked, per the brief.
+
+Also re-run in this cycle, same result as the 2026-12-29 entries: `TestGTK_GnutellaBrowseOracle`,
+`TestGTK_GnutellaForwardOracle` and `TestGTK_GnutellaPushOracle` PASS. `TestGTK_Gnutella2Oracle`
+FAILs with `403 Need a G2 Hub`, and `TestGTK_GnutellaRelayOracle` FAILs with the leaf-check block
+(`403 High Outdegree and Dynamic Querying Required`). Both are recorded above and neither file was
+touched.
+
 ### P1 explicit unverified job: live run of the Transfers panel (2026-12-30)
 
 A live check of the unverified state, not a string match. No file under `internal/`
@@ -818,6 +878,39 @@ flags at a time that suits the user, or accept a Chrome/Playwright run as the st
 The live run above did not reach the swarm's trust gate; the job stays queued. Still open,
 and still out of scope for the unverified-state brief: the production feed of a live
 job's sources into the swarm. The maintainer also decides when the ROADMAP bullet is ticked.
+
+### Job feed: what the first hand-off leaves open (2026-12-30)
+
+The feed in `internal/jobfeed` is the first path from a stored job to an engine. It was scoped
+to a Gnutella-only, whole-file download, and these are the choices it makes on purpose:
+
+- **No gtk-gnutella oracle run through a job.** The test uses a scripted servent. Next step: a
+  job whose URI names the gtk instance, run through the same supervisor and feed, with the same
+  assertions. It was not written because the brief fixed the oracle command to the existing test.
+- **Source identity is name and size, not the URI host.** The URI host is dialled, but the hit
+  that is fetched is whichever peer answers with the exact name and, when set, the job's size.
+  Gnutella gives no stronger identity, so the result is unverified. A job with size 0 accepts the
+  first exact-name hit.
+- **Transient fetch errors are terminal.** Any `Fetch` error, including a dropped connection,
+  moves the job to `failed`, and failed cannot be resumed. A retry-with-backoff policy would
+  need a new state or a queued return, and that is a maintainer decision.
+- **Jobs are not in the swarm.** The feed writes the file to `download_dir` and reports whole-file
+  progress. It does not register blocks with the scheduler or the swarm trust gate. The mixed-job
+  swarm question above is unchanged.
+- **Scheme and network limits.** Only `gnutella://` URIs are fed. `g1://` and `g2://` are not,
+  and BitTorrent and eD2K jobs stay `queued` because no worker consumes them yet. G2 has no
+  block mapper, and this feed does not use G2 transfers.
+- **Pause does not stop a search already in flight.** `Search` waits out `SearchTimeout` (5 s
+  by default) and cannot be cancelled. Pausing cancels the fetch, and the next poll stops any
+  new search. The in-flight search finishes first.
+- **Dialled sources may not be connected yet.** A job searches the peers connected at that
+  moment, so it retries every `Interval` (30 s in production) until its source connects. A
+  pre-existing gap also remains: a dial loop enters `e.peers` before its handshake, so `Search`
+  can write a QUERY ahead of the outbound CONNECT. This window is milliseconds long and was not
+  changed here.
+- **Re-searches never stop.** A job with no source is searched every `Interval` until it is
+  paused, removed or found. That keeps a QUERY on the wire every 30 s per waiting job, which is
+  worth a maintainer's look before many jobs are queued at once.
 
 ### G2 UDP inflate: what the change leaves out (2026-12-29)
 
