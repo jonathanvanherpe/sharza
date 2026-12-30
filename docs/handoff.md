@@ -6,6 +6,29 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 explicit unverified job: Transfers panel screenshot, second run (2026-12-30)
+
+Browser evidence for the UI clause of the P1 unverified-job bullet, run from `main` with no code
+change. No file under `internal/` or `cmd/` changed; no schema or stored `verified` change.
+
+- `sharzad` with `worker_roles: ["g2"]`, Gnutella enabled, peer `127.0.0.1:16399` (scripted
+  `scripted-seed/0.1` servent, not gtk-gnutella). One job added with
+  `sharza-ctl add gnutella://127.0.0.1:16399/seed-file-1`. The CLI printed the unverified note,
+  and `/api/jobs` reported `"verification": "unverified"`. Daemon and peer are stopped.
+- Browser: headless Chrome via Playwright, throwaway profile, against the live daemon. The
+  Transfers row shows the `unverified` badge in the verified column. The one-line note under the
+  table reads "unverified this job has no verifiable source (Gnutella has no content hash), so its
+  blocks are not trusted as verified." No console errors.
+- Evidence: `/tmp/opencode/unverified-run2/transfers-panel-2.png` (panel) and
+  `transfers-full-2.png` (page), with `browser-check-2.json`.
+- Not run: the **verified** badge side. No hashed BitTorrent or eD2K source was available and no
+  BT or ed2k worker was running, so no verified job could be shown in the same run.
+- Gate: `go build ./...`, `go vet ./...`, `go test -race -count=1 ./...` (18 packages `ok`, exit 0),
+  `go test -run xxxNONExxx` canary, SPDX (189 `.go` files, none missing), `CGO_ENABLED=0 go list
+  -deps ./cmd/sharzad` shows no cgo, `CGO_ENABLED=0 go build ./...`. The `TestGTK_*` oracle tests
+  **SKIP** because gtk-gnutella is not installed. That is not a pass.
+- The ROADMAP bullet is not ticked. That is the maintainer's call.
+
 ### P1 job feed: the stored-job path is proven against gtk-gnutella (2026-12-30)
 
 Test-only slice. No file under `internal/` or `cmd/` changed. The new file is
@@ -899,6 +922,18 @@ Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
 They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
+
+### P1 unverified job: what the Transfers screenshot does not show (2026-12-30)
+
+Left open, each out of scope for the screenshot slice:
+
+- The verified badge beside the unverified one. It needs a job with a hashed BitTorrent or eD2K
+  source, run against a live worker. Neither was available on this host in the run.
+- gtk-gnutella is not installed, so the `TestGTK_*` oracle tests still SKIP. The binary and
+  `.deb` sit in `~/Projects/sharza-references/`. Installing one is a system change and needs the
+  maintainer's approval.
+- The pause, resume and remove oracle run against a real engine, and the mixed-job check (the
+  "production source feed" point below). These are the next slice.
 
 ### Firefox MCP needs a Marionette-enabled Firefox for the live UI check (2026-12-30)
 
