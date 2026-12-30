@@ -201,6 +201,11 @@ type Engine struct {
 	// so a host listed by both the config and a webcache (or by two
 	// caches) gets one loop, not two competing connections.
 	dialed map[string]struct{}
+
+	// closing is set under mu just before Run waits for its goroutines.
+	// AddPeer checks it under the same lock, so a dial loop can never be
+	// added after Wait has started.
+	closing bool
 }
 
 // New returns an idle engine. Call Run with the desired options.
@@ -323,8 +328,35 @@ func (e *Engine) Run(ctx context.Context, opts Options) error {
 	// (added before this point), the dial loops started from Run, and
 	// the cache loops started from Run, whose startDial calls happen
 	// while their own count is still held.
+	e.mu.Lock()
+	e.closing = true
+	e.mu.Unlock()
 	e.wg.Wait()
 	logf("stopped")
+	return nil
+}
+
+// AddPeer starts a dial loop for addr after Run has started, exactly as a
+// configured peer is dialled: it retries with backoff and survives the
+// peer going away. It is how a job's Gnutella source is made reachable
+// without restarting the engine. Calling it for an address already dialled
+// is a no-op. It returns an error before Run has started or after Run has
+// begun to stop, so the caller knows the address was not dialled.
+func (e *Engine) AddPeer(ctx context.Context, addr string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.started {
+		return errors.New("gnutella: add peer: engine not running")
+	}
+	if e.closing {
+		return errors.New("gnutella: add peer: engine is stopping")
+	}
+	if _, dup := e.dialed[addr]; dup {
+		return nil
+	}
+	e.dialed[addr] = struct{}{}
+	e.wg.Add(1)
+	go e.dialLoop(ctx, addr)
 	return nil
 }
 
