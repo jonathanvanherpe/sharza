@@ -98,7 +98,10 @@ g2.doxu.org specification read alongside Shareaza's implementation.
   (`gnutella_caches`) feeds the dial loop, and `ukhl:` KHL endpoints are accepted
   in config. Open decisions: default `gnutella_caches`, and live `ukhl:`
   verification.
-- explicit **unverified job** state where a job is Gnutella-only
+- explicit **unverified job** state where a job is Gnutella-only. Landed and
+  verified 2026-12-30 (tests and mutation checks in `docs/handoff.md`). Still
+  open: a live browser run of the Transfers panel, and confirming that a live
+  mixed job reaches the swarm's trust gate end to end.
 - full job list, add, pause, resume, remove in web UI and CLI against a real
   engine (this is the first phase the UI controls something real)
 
