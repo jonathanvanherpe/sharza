@@ -77,6 +77,7 @@ func serveConn(ctx context.Context, pc *peerConn, inbound bool, opts Options, la
 	if err != nil {
 		return err
 	}
+	signal(pc.established)
 	if c, ok := next.(io.Closer); ok {
 		defer c.Close()
 	}

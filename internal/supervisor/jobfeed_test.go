@@ -133,6 +133,14 @@ func fileServer(t *testing.T, name string, content []byte) uint16 {
 // socket on its own connection. The returned func stops both and waits.
 func startEngineAndFeed(t *testing.T, h *harness, dlDir string) {
 	t.Helper()
+	startEngineAndFeedEvery(t, h, dlDir, 100*time.Millisecond)
+}
+
+// startEngineAndFeedEvery is startEngineAndFeed with the feed's poll and
+// search interval set by the caller. The production default is
+// jobfeed.DefaultInterval, which a timing test must use to see the real delay.
+func startEngineAndFeedEvery(t *testing.T, h *harness, dlDir string, interval time.Duration) {
+	t.Helper()
 	eng := gnutella.New()
 	engCtx, engCancel := context.WithCancel(context.Background())
 	engDone := make(chan error, 1)
@@ -152,7 +160,7 @@ func startEngineAndFeed(t *testing.T, h *harness, dlDir string) {
 	go func() {
 		feedDone <- jobfeed.Run(feedCtx, ctl, eng, jobfeed.Config{
 			DownloadDir: dlDir,
-			Interval:    100 * time.Millisecond,
+			Interval:    interval,
 			Logf:        t.Logf,
 		})
 	}()
@@ -269,6 +277,46 @@ func TestGnutellaJobLeavesQueuedAndReachesEngine(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].Verification != VerificationUnverified {
 		t.Errorf("listed verification = %+v, want one unverified job", list)
+	}
+}
+
+// TestGnutellaJobFedAtProductionInterval checks that a Gnutella job starts
+// downloading within the feed's production interval. The feed dials the job's
+// source and searches at once. The search must run after the handshake, or
+// it finds no peers and waits a full DefaultInterval (30 s) before it
+// searches again. This test uses the default interval, which the other feed
+// tests shorten and so cannot see that delay.
+func TestGnutellaJobFedAtProductionInterval(t *testing.T) {
+	const name = "seed-file-3"
+	content := bytes.Repeat([]byte("sharza gnutella timing "), 2600)
+
+	httpPort := fileServer(t, name, content)
+	servent := startServent(t, name, len(content), httpPort)
+
+	h := newHarness(t)
+	var added AddJobReply
+	if err := h.call(rpc.MethodJobsAdd, AddJobParams{
+		Name: name,
+		Size: int64(len(content)),
+		URIs: []string{"gnutella://" + servent.addr() + "/" + name},
+	}, &added); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	dlDir := t.TempDir()
+	startedAt := time.Now()
+	startEngineAndFeedEvery(t, h, dlDir, jobfeed.DefaultInterval)
+
+	// Half the production interval: a search that waits a full interval
+	// before its retry cannot complete inside this window.
+	budget := jobfeed.DefaultInterval / 2
+	done := waitForJob(t, h, added.Job.ID, budget, store.StateCompleted, store.StateFailed)
+	if done.State != store.StateCompleted {
+		t.Fatalf("job %s ended %q: %s", done.ID, done.State, done.Error)
+	}
+	t.Logf("job completed %s after the engine was ready", time.Since(startedAt).Round(time.Millisecond))
+	if servent.queries.Load() == 0 {
+		t.Error("the scripted peer was never asked a query")
 	}
 }
 

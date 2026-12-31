@@ -34,6 +34,12 @@ const (
 	dialBackoffMax = 30 * time.Second
 )
 
+// addPeerWait bounds how long AddPeer waits for its first dial attempt to
+// finish. It is a backstop: a connect is bounded by dialTimeout and a
+// handshake by handshakeDeadline, so the wait normally ends on the attempt's
+// own outcome well before this.
+const addPeerWait = 15 * time.Second
+
 // searchTimeout is the default window Search waits for QUERYHITs after
 // writing its QUERY. The window always runs to the end, so a peer that
 // answers first does not cut short the peers that have not answered yet;
@@ -169,6 +175,9 @@ type peerConn struct {
 	// X-Ultrapeer: True. It classifies the link only; it changes nothing
 	// about how the link is served.
 	ultrapeer atomic.Bool
+	// established, when set, is called once the handshake has agreed. It
+	// is nil unless AddPeer is waiting on this attempt.
+	established func()
 }
 
 // write sends b to the peer connection, serialising concurrent writers.
@@ -420,21 +429,40 @@ func (e *Engine) UltrapeerLinks() int {
 // without restarting the engine. Calling it for an address already dialled
 // is a no-op. It returns an error before Run has started or after Run has
 // begun to stop, so the caller knows the address was not dialled.
+//
+// For a new address AddPeer returns once the first attempt has finished:
+// the handshake has agreed, or the connect or handshake has failed. A caller
+// that searches next therefore sees the peer. Otherwise the search runs
+// before the link exists, finds nothing, and waits out the caller's whole
+// retry interval. The wait is bounded by addPeerWait and by ctx.
 func (e *Engine) AddPeer(ctx context.Context, addr string) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.started {
+		e.mu.Unlock()
 		return errors.New("gnutella: add peer: engine not running")
 	}
 	if e.closing {
+		e.mu.Unlock()
 		return errors.New("gnutella: add peer: engine is stopping")
 	}
 	if _, dup := e.dialed[addr]; dup {
+		e.mu.Unlock()
 		return nil
 	}
 	e.dialed[addr] = struct{}{}
+	first := make(chan struct{})
+	firstOnce := sync.OnceFunc(func() { close(first) })
 	e.wg.Add(1)
-	go e.dialLoop(ctx, addr)
+	go e.dialLoop(ctx, addr, firstOnce)
+	e.mu.Unlock()
+
+	timer := time.NewTimer(addPeerWait)
+	defer timer.Stop()
+	select {
+	case <-first:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 	return nil
 }
 
@@ -457,7 +485,7 @@ func (e *Engine) startDial(ctx context.Context, addr string) {
 	e.mu.Unlock()
 
 	e.wg.Add(1)
-	go e.dialLoop(ctx, addr)
+	go e.dialLoop(ctx, addr, nil)
 }
 
 // cacheLoop fetches one webcache and hands every host it returns to
@@ -540,7 +568,11 @@ func (e *Engine) fetchKHL(ctx context.Context, endpoint string) ([]KHLHost, erro
 // exponential backoff capped at dialBackoffMax: a peer that is down at
 // startup may come up later, and a refusal may become an acceptance
 // when the far side frees a slot.
-func (e *Engine) dialLoop(ctx context.Context, addr string) {
+//
+// first, when not nil, is called once the first attempt has finished: the
+// handshake agreed, or the attempt failed before that. It is a sync.OnceFunc,
+// so later attempts calling it again are harmless.
+func (e *Engine) dialLoop(ctx context.Context, addr string, first func()) {
 	defer e.wg.Done()
 	logf := e.opts.Logf
 	delay := dialBackoff
@@ -548,14 +580,18 @@ func (e *Engine) dialLoop(ctx context.Context, addr string) {
 		conn, err := net.DialTimeout("tcp", addr, dialTimeout)
 		if err != nil {
 			logf("dial %s failed: %v (retrying in %s)", addr, err, delay)
+			signal(first)
 		} else {
-			pc := &peerConn{conn: conn, addr: conn.RemoteAddr()}
+			pc := &peerConn{conn: conn, addr: conn.RemoteAddr(), established: first}
 			e.mu.Lock()
 			e.peers[pc] = struct{}{}
 			e.mu.Unlock()
 			if err := serveConn(ctx, pc, false, e.opts, e.laddr); err != nil && ctx.Err() == nil {
 				logf("peer %s: %v", addr, err)
 			}
+			// A handshake that failed never reached established. Release
+			// the waiter now rather than at its backstop.
+			signal(first)
 			e.mu.Lock()
 			delete(e.peers, pc)
 			e.mu.Unlock()
@@ -576,6 +612,13 @@ func (e *Engine) dialLoop(ctx context.Context, addr string) {
 			return
 		case <-time.After(delay):
 		}
+	}
+}
+
+// signal calls f if it is set.
+func signal(f func()) {
+	if f != nil {
+		f()
 	}
 }
 
