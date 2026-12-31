@@ -1550,6 +1550,31 @@ differential test later:
 
 ## Open questions (this cycle)
 
+### P3 restart: no re-download is now asserted, two gaps remain (2026-12-31)
+
+The "restart with no re-download is only partly evidenced" note in the
+BitTorrent section above is now resolved. `TestTorrentSurvivesRestart` completes
+from disk before the peer is reattached, then asserts zero fetched bytes.
+`TestTransmissionRestartNoRedownload` runs the same leg against
+`/usr/bin/transmission-daemon`: Sharza leeches to completion, is closed, and is
+restarted on the same state dir. Post-restart `ConnStats.BytesReadUsefulData`
+is 0, against 35 in the first session. Deleting the restored data before the
+restart turns both tests red. The check was reverted and confirmed by SHA-256.
+
+- **"Daemon restart" is a `bt.Client` restart.** Nothing under `cmd/` or
+  `internal/` imports `internal/engine/bt` yet, so there is no daemon wiring to
+  restart. The test closes the `Client`, builds a new one on the same
+  `DataDir`, and reloads via `SaveTorrents`/`LoadTorrents`. When the bt worker
+  is wired in, the restart should be re-proven through the real process.
+- **A complete torrent dials no peers.** After restart, `ActivePeers` stays 0
+  because nothing is wanted. The zero-byte assertion therefore rests on
+  "complete from disk before reattach", plus a 1s settle window. A live
+  connection is not proven.
+- **Duplicated daemon launcher.** `TestTransmissionRestartNoRedownload` copies
+  the launch and staging code from `TestTransmissionOracle` rather than sharing
+  it. Extract a helper if a third oracle needs it.
+- **Teardown log noise** under `-race` is unchanged, as recorded above.
+
 ### P1 item 4: the forward oracle cannot make Sharza an ultrapeer without a handshake change (2026-12-31)
 
 The brief for P1 item 4 asked for an ultrapeer-to-ultrapeer topology in
