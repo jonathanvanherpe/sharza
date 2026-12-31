@@ -6,6 +6,57 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 job feed: the 30 s stall under gtk-gnutella was the first search running before the handshake (2026-12-31)
+
+`TestGTK_GnutellaJob` took about 74 s for a 64 KiB file. The cause was the race between
+`Engine.AddPeer` and the feed's first search. It was not the feed's poll loop, and the
+download itself is fast.
+
+Trace, measured before any change. Timestamps are from temporary stderr lines in
+`internal/jobfeed/feed.go` and `internal/engine/gnutella/engine.go`, reverted afterwards:
+
+- `22:22:56.746` transfer starts. `AddPeer` returns at once, because it only starts the dial
+  goroutine.
+- `22:22:56.746` the first `Search` runs with `peers=0`. The search returns no hits and
+  `findHit` waits `Interval`.
+- `22:22:56.746` the dial connects, one instant after the search. The handshake had not run.
+- `22:23:26.754` the second search runs, 30.008 s later, with `peers=1`. That is the
+  `DefaultInterval`.
+- `22:23:31.758` the search returns its hit after the 5 s `SearchTimeout` window.
+- `22:23:31.759`-`31.963` the fetch runs, 0.2 s. The job is `completed`.
+
+So the job itself took about 35 s, of which 30 s was the interval wait the race caused. The
+rest of the 74 s is test setup: gtk start, the 5 s library-scan sleep and the daemon build. I did
+not break the setup down further. The 30 s was the only feed-side delay.
+
+Why the feed did not catch it: `TestGnutellaJobLeavesQueuedAndReachesEngine` runs with a 100 ms
+`Interval`, so the race costs 0.1 s there and is invisible.
+
+The change (`internal/engine/gnutella`): `AddPeer` now returns once the first dial attempt has
+finished. The attempt ends when the handshake agrees (`serveConn` signals after `p.connect`), or
+when the connect or the handshake fails. The wait is bounded by `addPeerWait` (15 s) and by the
+caller's context. The dial loop keeps its retry and backoff unchanged. `startDial`, which configured
+peers and webcaches use, is unchanged and does not wait. The feed (`internal/jobfeed`) is unchanged.
+`download.go`, the `jobsReport` rules and the unverified logic are unchanged.
+
+Test: `TestGnutellaJobFedAtProductionInterval` (`internal/supervisor/jobfeed_test.go`). It uses the
+production `jobfeed.DefaultInterval` and requires the job to complete within half of it. Against the
+old code it failed 3 of 3 runs: `stayed "queued"` at the 15 s budget. With the fix it passes at about
+0.5 s, under `-race`, 3 runs.
+
+Mutation: HEAD's `engine.go` and `peer.go` were put back. The new test went red (`stayed "queued"`,
+15.0 s). My files were restored, and the SHA-256 of both matches the copies taken before the revert.
+
+Oracle: `TestGTK_GnutellaJob` PASSES, not SKIP, against
+`~/Projects/sharza-references/gtk-gnutella/src/gtk-gnutella`. Test wall time is 43.4 s, down from
+72.6 s and 73.8 s before the change. The job reaches `completed` with `complete == size` (65536),
+and the worker log shows the running report and the download from `127.0.0.1:<gtk>`. Regression
+under the same env var: `TestGTK_GnutellaOracle`, `TestGTK_GnutellaBrowseOracle` and
+`TestGTK_GnutellaPushOracle` all PASS.
+
+Not traced after the fix: the remaining setup time, and the 5 s `SearchTimeout` in the job's own
+time. The 5 s is an engine policy and was not changed.
+
 ### P1 job lifecycle against gtk-gnutella: gate not passed, pause is still a race (2026-12-30)
 
 The lifecycle oracle is **still red**. `docs/ROADMAP.md` is not ticked and no pass is claimed.
@@ -1005,6 +1056,21 @@ Left open: browse, push, query forwarding and Gnutella2 have no oracle evidence.
 They are listed in `docs/ROADMAP.md` under P1.
 
 ## Open questions
+
+### P1 job feed: the dial loop is bound to the job, so a resumed job does not redial its source
+
+`feed.transfer` calls `AddPeer(ctx, addr)` with the job's transfer context. When a job is paused or
+removed, that context ends, the dial loop exits, and the address stays in `Engine.dialed`. A later
+`AddPeer` for the same address is a no-op, so a resumed job would search with no link to its source.
+This is read from the code and not confirmed by a test or an oracle run. The fix belongs in the
+dial-loop lifetime, which is outside this slice. It needs a maintainer decision on whether a dial
+loop should outlive a job. This change does not alter that behaviour.
+
+### P1 job feed: the first search still waits 5 s for hits
+
+`Engine.Search` always waits `SearchTimeout` (5 s) when a peer accepted the query, so every feed
+search costs 5 s even when the hit arrives at once. The oracle's remaining job time is mostly this
+window. Shortening it changes the engine's search policy, so it is left for the maintainer.
 
 ### P1 job lifecycle against gtk-gnutella: pause mid-transfer is blocked (2026-12-30)
 
