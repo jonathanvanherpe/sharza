@@ -1550,6 +1550,50 @@ differential test later:
 
 ## Open questions (this cycle)
 
+### P1 item 4: the forward oracle cannot make Sharza an ultrapeer without a handshake change (2026-12-31)
+
+The brief for P1 item 4 asked for an ultrapeer-to-ultrapeer topology in
+`TestGTK_GnutellaForwardOracle`, so that Sharza forwards a QUERY and relays a
+QUERYHIT on the gtk path. That is blocked, and the cycle stopped without a
+test or engine change. No code was touched.
+
+- **The engine never declares itself an ultrapeer.** The connect request
+  hard-codes `X-Ultrapeer: False` with `X-Ultrapeer-Needed: True`
+  (`peer.go`, `connect`). The accept reply sends only `Listen-IP`,
+  `Remote-IP` and `User-Agent`, with no `X-Ultrapeer` (`peer.go`, `accept`).
+  There is no option that changes either. A test cannot make Sharza send
+  `X-Ultrapeer: True` without rewriting the handshake bytes on the wire.
+- **A byte-rewriting tap would be a false claim.** The forwarding path does
+  not read the ultrapeer flag (it is used only by `UltrapeerLinks`), so a tap
+  that forged `X-Ultrapeer: True` would make the oracle go green while Sharza
+  advertised a role it does not implement. Rejected for the same reason as
+  the X-Degree and X-Dynamic-Querying advertisement in the relay blocker below.
+- **Evidence.** `TestGTK_GnutellaRelayOracle` still FAILS at the attach step
+  against gtk-gnutella 1.3.2-31 (`inbound 127.0.0.1: client refused connection:
+  204 Shielded leaf node (4 peers max)`). gtk's ultrapeer side treats a peer
+  as an ultrapeer only when it sends `X-Ultrapeer: True` (`nodes.c`, around
+  line 6535). Sharza never sends it, so gtk never classifies Sharza as a peer
+  it would route through.
+- **What it would take.** A new engine piece: an ultrapeer role option that
+  sends `X-Ultrapeer: True` on both paths, accepts and routes leaves, and,
+  for gtk leaves, the `X-Degree` and `X-Dynamic-Querying` capabilities that
+  gtk requires (`nodes.c`, around line 7163). Those are a P1 capability change,
+  not an item-4 fix, so they belong to a maintainer decision.
+- **Baseline on the unchanged tree (2026-12-31).** `go build`, `go vet`, and
+  `CGO_ENABLED=0 go build` pass, `go list -deps ./cmd/sharzad` prints no cgo,
+  and every `.go` file carries the SPDX header. `TestGTK_GnutellaForwardOracle`,
+  `TestGTK_GnutellaOracle`, `TestGTK_GnutellaBrowseOracle` and
+  `TestGTK_GnutellaPushOracle` all PASS (not SKIP). The mutation check was not
+  run, because the oracle was not changed.
+- **The ROADMAP item 4 text is still stale.** It says "no gtk-gnutella
+  multi-hop oracle run yet". `TestGTK_GnutellaForwardOracle` passes, as this
+  file records above. The maintainer decides whether to tick it. The brief
+  said not to.
+- **The horizon case is already covered in scripted form.**
+  `TestQueryAtTTLOneIsAnsweredButNotForwarded` (`forward_test.go`) checks the
+  TTL-1 horizon over real TCP. A gtk-side horizon check would need the same
+  ultrapeer role, so it waits with the blocker above.
+
 ### P1 Gnutella download: pause keeps the partial file (2026-12-31)
 
 Resolved in code. `FetchWithClient` no longer calls `truncateTo` when a body read fails
