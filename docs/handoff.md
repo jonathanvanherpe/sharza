@@ -1575,6 +1575,38 @@ restart turns both tests red. The check was reverted and confirmed by SHA-256.
   it. Extract a helper if a third oracle needs it.
 - **Teardown log noise** under `-race` is unchanged, as recorded above.
 
+### P1 bullet 5: the G2 TCP leg is refused by gtk as a leaf, and the fix is a handshake change (2026-01-01)
+
+`TestGTK_Gnutella2Oracle` still FAILS, and the cycle stopped without an engine
+change. The UDP `/PI` to `/PO` leg passes. The failure is on the TCP leg:
+`G2 TCP link to gtk-gnutella on 127.0.0.1:6376: peer refused g2 link: 403 Need a G2 Hub`.
+
+- **Not a gtk config problem.** `nodes.c` (around line 6690) refuses any
+  G2 CONNECT whose `X-Hub` is not `True`. It does this on the incoming path too,
+  because the check has no incoming guard. Setting `enable_g2`, `max_g2_hubs`,
+  `configured_peermode` or `force_local_ip` does not change it.
+- **The cause is the header Sharza sends.** `connectG2` (`peer.go`) sends
+  `X-Hub: False` with `X-Hub-Needed: True`. gtk's X-Hub parser sets `field = NULL`
+  on `False`, so the check fires. Omitting `X-Hub` would also fail.
+- **Evidence.** A raw CONNECT to a gtk 1.3.2-31 instance with
+  `Accept: application/x-gnutella2` returned `403 Need a G2 Hub` with
+  `X-Hub: False`, and `200 OK` with `X-Hub: True`. That diagnostic ran in a
+  throwaway config dir under `/tmp/opencode` and did not touch the repo.
+- **What it would take.** Sharza would have to advertise G2 hub capability on
+  the G2 CONNECT, which is a P1 handshake capability change. That is a
+  maintainer decision, the same kind as bullet 4's ultrapeer role. Until it is
+  made, the oracle cannot reach its TCP leg.
+- **Left as is.** The test was not skipped or weakened, and the G2 handshake,
+  `g2link.go`, `g2transfer.go`, `g2udp.go` and `hub.go` are unchanged. The only
+  edit is a doc comment in `oracle_gtkgnutella_g2_test.go` that records this
+  blocker. Bullet 5 is not ticked.
+- **Not run in this cycle.** The sandbox denied shell and external-directory
+  access partway through, so `go build`, `go vet`, `go test -race ./...`, the
+  four regression oracles, the cgo check, the SPDX check, the UDP mutation and
+  `/verify` were not run. The `pkill` cleanup of the throwaway gtk instance on
+  port 6377 was also not run, so that process may still be alive. Its dir is
+  `/tmp/opencode/g2diag.zpLx`, and it can be killed by hand.
+
 ### P1 item 4: the forward oracle cannot make Sharza an ultrapeer without a handshake change (2026-12-31)
 
 The brief for P1 item 4 asked for an ultrapeer-to-ultrapeer topology in
