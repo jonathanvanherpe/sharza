@@ -4,7 +4,6 @@ package bt
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"testing"
 	"time"
@@ -119,18 +118,21 @@ func TestTorrentSurvivesRestart(t *testing.T) {
 	rt := loaded[0]
 	baseline := fetchedFromPeers(rt)
 
+	// Completion must come from the on-disk state alone, before any peer is
+	// attached. Otherwise a zero-byte result could be produced by a torrent
+	// that was never complete and simply had not asked for pieces yet.
+	awaitCompleteFromDisk(t, rt, 30*time.Second)
+
 	// Connect the restored torrent to the still-running seeder. If the
 	// restart lost the on-disk state, the torrent would now re-fetch from
 	// the seeder and the counter below would rise.
+	// A complete torrent with nothing wanted does not dial peers, so no
+	// connection is expected here. The zero-byte check is still meaningful:
+	// awaitCompleteFromDisk already proved the torrent needs nothing, and the
+	// settle window gives any unexpected request time to show up.
 	rt.DownloadAll()
 	rt.AddClientPeer(seeder.inner)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	select {
-	case <-rt.Complete().On():
-	case <-ctx.Done():
-	}
+	time.Sleep(time.Second)
 
 	if got := rt.BytesCompleted(); got != rt.Length() {
 		t.Errorf("BytesCompleted=%d, want Length=%d", got, rt.Length())
@@ -138,6 +140,7 @@ func TestTorrentSurvivesRestart(t *testing.T) {
 	if !rt.Complete().Bool() {
 		t.Errorf("Complete() = false, want true")
 	}
+	t.Logf("post-restart ConnStats.BytesReadUsefulData=%d", fetchedFromPeers(rt))
 	if delta := fetchedFromPeers(rt) - baseline; delta != 0 {
 		t.Errorf("post-restart fetched from peers = %d bytes, want 0 (no re-download)", delta)
 	}
@@ -145,3 +148,16 @@ func TestTorrentSurvivesRestart(t *testing.T) {
 		t.Errorf("VerifyData: %v", err)
 	}
 }
+
+// awaitCompleteFromDisk fails the test unless tor becomes complete within
+// timeout. It must be called before any peer is attached.
+func awaitCompleteFromDisk(t *testing.T, tor *torrent.Torrent, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-tor.Complete().On():
+	case <-time.After(timeout):
+		t.Fatalf("restored torrent not complete from disk after %v (bytes=%d/%d)",
+			timeout, tor.BytesCompleted(), tor.Length())
+	}
+}
+
