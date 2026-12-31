@@ -1983,3 +1983,31 @@ Out of scope for the browser-evidence slice, and still open:
   decides the tick.
 - **`gh pr list --state open`** was not re-checked in this cycle. The brief said the maintainer
   should confirm there are no open PRs before the harness opens a branch.
+
+### P3 per-job rate limits: blocked on anacrolix, not implemented (2026-12-31)
+
+Task brief selected P3 per-job rate limits. No code changed. The vendored
+`anacrolix/torrent` v1.61.0 has no per-torrent limiter hook:
+
+- Upload pacing reads `c.t.cl.config.UploadRateLimiter` directly
+  (`peerconn.go`, `maximumPeerRequestChunkLength`), so it is client-wide.
+- Download throttling wraps the peer reader once in `client.go`
+  (`newDownloadRateLimitedReader`) before the handshake, so the torrent is not
+  known at that point.
+- `Callbacks` (`ReadMessage`, `NewPeer`, `PeerConnAdded`) fire after bytes are
+  already read, so they cannot pace the read.
+- The only per-torrent controls are on/off toggles
+  (`DisallowDataDownload`, `DisallowDataUpload`). They are not rate limits.
+
+A real per-job limiter therefore needs one of: a patched or forked anacrolix
+(a dependency change, which the brief rules out), or a rewrite of peer I/O
+inside `bt`. Either is a maintainer decision. Per-job limits settable through
+RPC or the store would also touch the job schema, which is a human gate.
+
+Open questions:
+- Approve a forked or patched anacrolix with a per-torrent limiter hook, or
+  accept a coarser scheduler-level approach that only toggles data flow?
+- Is a per-job limit a schema field (human gate) or only a daemon-wide default?
+- The global limits have no caller outside `bt` (`Options` is not populated
+  from config or the supervisor), so the global limit is not reachable from the
+  daemon yet either.
