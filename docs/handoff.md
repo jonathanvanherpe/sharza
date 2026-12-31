@@ -2146,3 +2146,48 @@ Open questions:
 - The global limits have no caller outside `bt` (`Options` is not populated
   from config or the supervisor), so the global limit is not reachable from the
   daemon yet either.
+
+### P1 explicit unverified job: browser evidence on the dedicated profile (2027-01-01)
+
+Task brief selected the P1 "explicit unverified job state" browser-evidence step. No
+code or harness changed. Evidence:
+
+- `SHARZA_CDP_URL=http://127.0.0.1:9223 node harness/transfers-browser-check.mjs` exited 0
+  with all 12 checks passing. The run attached to the dedicated Chrome profile
+  (`~/.config/playwright-chrome`), not the throwaway headless fallback, and drove a live
+  `sharzad` built from the tree.
+- The Gnutella-only job rendered the `unverified` badge with the note "this job has no
+  verifiable source (Gnutella has no content hash), so its blocks are not trusted as verified".
+  The BitTorrent magnet job rendered `verified` with no unverified badge. The API and
+  `sharza-ctl jobs` agreed with the DOM. No console or page errors.
+- Screenshot of the Transfers panel: `/tmp/opencode/sharza-transfers/transfers-panel.png`
+  (not copied into `docs/`; the maintainer can ask for it to be kept).
+- Gates run on this tree: `go build ./...`, `go vet ./...`, `go test -count=1 ./...`,
+  `go test -race ./...`, the canary `go test -run xxxNONExxx ./...`,
+  `CGO_ENABLED=0 go list -deps ./cmd/sharzad` (no cgo), `CGO_ENABLED=0 go build ./...`,
+  `go list -m`, and the SPDX header check. All passed.
+
+Environment gotcha found on the way (not fixed in the harness):
+
+- The dedicated Chrome started with the `AGENTS.md` command hung on every screenshot,
+  including a bare `about:blank` page (`Page.captureScreenshot` never returned). It worked
+  after a restart with `--ozone-platform=x11 --disable-gpu` added. The `AGENTS.md` launch line
+  should carry those flags on this host. The harness itself needed no change.
+
+Left open, each out of scope for this slice:
+
+- **Live engine run.** Workers are off, so neither seeded job leaves `queued`. The run proves
+  stored verification state reaches the panel. It does not prove a Gnutella job downloads or
+  that a BitTorrent job's verification is driven by the engine.
+- **Mixed-job swarm check** ("a live mixed job reaches the swarm's trust gate"). Still needs a
+  live BT or ed2k source. Separate slice.
+- **ROADMAP tick.** The bullet stays annotated, not ticked. The maintainer decides.
+- **P1 items 4 and 5** remain blocked on the maintainer decisions recorded above.
+
+Open questions:
+
+- Keep the `transfers-panel.png` screenshot under `docs/` as evidence, or leave it in `/tmp`?
+- The Transfers panel's name column shows the job id, not the magnet `dn=` name or the
+  Gnutella path. Cosmetic and outside this brief's scope; flag it if it matters for the exit gate.
+- `gh pr list --state open` was not re-checked in this cycle. The maintainer should confirm no
+  open PRs before the harness opens a branch.
