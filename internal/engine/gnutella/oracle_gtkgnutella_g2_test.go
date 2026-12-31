@@ -22,6 +22,13 @@ package gnutella
 //     needs a G2 TCP link, which Sharza does not speak.
 //   - Whole-file transfer: a G2 hit is the only way to name a G2 source, so it
 //     is blocked by the same missing TCP link.
+//   - G2 TCP link (the second leg of this test): gtk-gnutella 1.3.2-31 refuses
+//     a leaf CONNECT with "403 Need a G2 Hub". Sharza's connectG2 sends
+//     X-Hub: False, and nodes.c clears the X-Hub field on "false" before its
+//     "Need a G2 Hub" test, which has no config switch. A raw CONNECT with
+//     X-Hub: True gets 200 OK from the same gtk, so the refusal needs Sharza
+//     to advertise G2 hub capability. That is a handshake change and a
+//     maintainer decision, so this leg is left failing rather than skipped.
 // Those legs remain open; see docs/handoff.md.
 
 import (
