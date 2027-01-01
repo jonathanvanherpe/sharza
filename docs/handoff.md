@@ -6,6 +6,56 @@ blocker.
 
 ## Resolved in this cycle
 
+### P1 explicit unverified job: mixed-job swarm check, swarm side (2027-01-02)
+
+The trust gate is exercised end to end against a live BitTorrent source. No production code changed.
+The new file is `internal/engine/bt/mixed_swarm_oracle_test.go`.
+
+- `TestMixedSwarmBTSourceReachesTrustGate` builds one swarm with both `bt` and `gnutella` declared up
+  front. Before any BT block is verified, Gnutella leases nothing and its completion stores nothing.
+  Transmission on loopback then seeds a 64 KiB torrent, and the leecher downloads it for real. Each
+  piece is fed through the BT adapter. The swarm completes, every block reads `VerifiedBy == "bt"`,
+  and Gnutella stays refused afterwards.
+- Piece length equals block length, so the adapter's one-to-one mapping holds. Adapter.Complete hands
+  the same bytes to every block of a piece, so this is a precondition and the test asserts it.
+- Oracle: the host Transmission daemon runs (`TestTransmissionOracle` passes on this host, not
+  skipped). qBittorrent is not installed, so that leg is not claimed.
+- Mutation: the BT feed loop was disabled. The test went red with `swarm not complete after bt source:
+  unverified=[0 1 2 3]`. The file was restored and is green again.
+- Gate on this tree: `go build`, `go vet`, `go test -count=1 ./...` and `go test -race -count=1 ./...`
+  all pass. Canary `go test -run xxxNONExxx ./...` is clean. `CGO_ENABLED=0 go list -deps ./cmd/sharzad`
+  shows no cgo, and `CGO_ENABLED=0 go build ./...` passes. All 196 `.go` files carry the SPDX header.
+  `go list -m` prints `github.com/jonathanvanherpe/sharza`.
+- ROADMAP bullet not ticked. That is the maintainer's call.
+
+What this does not show, and why:
+
+- **No production job-to-swarm feed exists.** `internal/supervisor/workers.go` only manages processes.
+  `internal/jobfeed` feeds Gnutella only, and `eligible` needs a `gnutella://` URI. The `bt` role idles
+  in `cmd/sharzad` (`runWorkerRole` default branch). `swarm.New` and `AddNetwork` are called only by
+  the engine adapters and tests. So a mixed job never reaches a swarm in production, and I did not
+  build a feed. Building one means wiring a BT engine into the job path, which is an architecture
+  decision.
+- **A mixed job cannot report `verified` under the current rule.** `verificationOf` and `jobsAdd`
+  require every URI to be hashed, and a `gnutella://` URI is never hashed. So `magnet:` plus
+  `gnutella://` stays `unverified` at the job level, even though the swarm verifies its blocks by
+  `bt`. The brief's "flips to verified" and its "do not change verificationOf" cannot both hold. The
+  job-level verdict is left as it is. Maintainer decision needed: does a mixed job with a hashed source
+  count as verified once its blocks are verified by that source, or must every source be hashed?
+- **Gnutella-only job, no BT source.** The job-level `unverified` verdict is covered by
+  `TestVerifiedOnlyForHashedSources` and `TestVerificationOfIgnoresStoredFlagWithoutHash`, which pass in
+  the full run. At the swarm level a Gnutella-only swarm still trusts its own blocks, which is the
+  existing open item below, so that case is not asserted here.
+
+Open questions:
+
+- Does a mixed job (hashed BT source plus `gnutella://`) count as `verified` once the swarm verifies its
+  blocks by BT? Today it is `unverified`, by the rule in `verify.go`. This needs a maintainer decision.
+- Who owns the job-to-swarm feed? The supervisor has no swarm, and the BT role has no engine in the job
+  path. Until that exists, the mixed-job check stays a swarm-level test.
+- Ordering: a Gnutella block completed before the BT source is declared is not refused. The test
+  declares both networks up front, so it does not reach this case. The open item above still applies.
+
 ### P1 job feed: the 30 s stall under gtk-gnutella was the first search running before the handshake (2026-12-31)
 
 `TestGTK_GnutellaJob` took about 74 s for a 64 KiB file. The cause was the race between
